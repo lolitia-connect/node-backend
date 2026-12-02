@@ -11,7 +11,12 @@ cur_dir=$(pwd)
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
 
 # check os
-if [[ -f /etc/redhat-release ]]; then
+release=""
+if [[ -f /etc/os-release ]] && grep -Eqi '^[[:space:]]*(ID|ID_LIKE)=.*(sles|suse|opensuse)' /etc/os-release; then
+    release="suse"
+elif [[ -f /etc/SuSE-release ]]; then
+    release="suse"
+elif [[ -f /etc/redhat-release ]]; then
     release="centos"
 elif cat /etc/issue | grep -Eqi "alpine"; then
     release="alpine"
@@ -19,12 +24,16 @@ elif cat /etc/issue | grep -Eqi "debian"; then
     release="debian"
 elif cat /etc/issue | grep -Eqi "ubuntu"; then
     release="ubuntu"
+elif cat /etc/issue | grep -Eqi "suse linux|sles"; then
+    release="suse"
 elif cat /etc/issue | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linux"; then
     release="centos"
 elif cat /proc/version | grep -Eqi "debian"; then
     release="debian"
 elif cat /proc/version | grep -Eqi "ubuntu"; then
     release="ubuntu"
+elif cat /proc/version | grep -Eqi "suse|sles"; then
+    release="suse"
 elif cat /proc/version | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linux"; then
     release="centos"
 elif cat /proc/version | grep -Eqi "arch"; then
@@ -99,6 +108,10 @@ if [[ x"${release}" == x"centos" ]]; then
     if [[ ${os_version} -eq 7 ]]; then
         echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
     fi
+elif [[ x"${release}" == x"suse" ]]; then
+    if [[ ${os_version} -lt 12 ]]; then
+        echo -e "${red}请使用 SLES 12 或更高版本的系统！${plain}\n" && exit 1
+    fi
 elif [[ x"${release}" == x"ubuntu" ]]; then
     if [[ ${os_version} -lt 16 ]]; then
         echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
@@ -149,6 +162,25 @@ install_base() {
         fi
     }
 
+    need_install_zypper() {
+        local packages=("$@")
+        local missing=()
+
+        # SLES 使用 zypper，包名与 RPM 数据库中的名称保持一致
+        local installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
+
+        for p in "${packages[@]}"; do
+            if ! echo "$installed_list" | grep -q "^${p}$"; then
+                missing+=("$p")
+            fi
+        done
+
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "安装缺失的包: ${missing[*]}"
+            zypper --non-interactive --no-gpg-checks install --auto-agree-with-licenses "${missing[@]}" >/dev/null 2>&1
+        fi
+    }
+
     need_install_apk() {
         local packages=("$@")
         local missing=()
@@ -177,6 +209,9 @@ install_base() {
         fi
         need_install_yum wget curl unzip tar cronie socat ca-certificates pv
         update-ca-trust force-enable >/dev/null 2>&1 || true
+    elif [[ x"${release}" == x"suse" ]]; then
+        need_install_zypper wget curl unzip tar cronie socat ca-certificates pv
+        update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"alpine" ]]; then
         need_install_apk wget curl unzip tar socat ca-certificates pv
         update-ca-certificates >/dev/null 2>&1 || true
