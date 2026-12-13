@@ -1,23 +1,137 @@
-# PPanel-node
+# PPanel 节点端
 
-A PPanel node server based on xray-core, modified from v2node.  
-一个基于xray内核的PPanel节点服务端，修改自v2node
+部署在代理服务器上的节点程序，用 Go 编写。它从服务端拉取节点配置和用户列表，承载代理流量，并把心跳、在线用户和流量用量上报给服务端。
 
-## 软件安装
+> 本项目基于 PPanel 修改制作。
 
-### 一键安装
+## 支持的功能
 
-```
+### 代理协议
+
+一个节点可以同时运行多个协议实例。
+
+- **xray-core**
+  - VLESS
+  - VMess
+  - Trojan
+  - Shadowsocks
+  - TUIC
+  - Hysteria
+  - Hysteria2
+  - AnyTLS
+- **Mieru**（基于 Mieru 官方包 `github.com/enfein/mieru/v3` 集成）
+  - Mieru
+- **Nowhere**（NW3，Go 原生实现）
+  - Nowhere
+
+VLESS、VMess、Trojan 支持 `tcp`、`ws`、`grpc`、`httpupgrade`、`splithttp`、`xhttp` 传输，以及 `tls`、`reality` 安全层。
+
+### 用户与流量
+
+- 定时从服务端拉取用户列表，只更新有增删变化的用户。
+- 定时上报心跳、在线用户和流量；失败的批次会重试，收到确认后才移除。
+- 按用户限速，以及设备数限制与在线设备准入。
+- 退出前上报剩余流量；更换核心时流量队列保留。
+
+### 证书
+
+- 通过 ACME 自动签发证书，支持 DNS 和 HTTP 验证，到期自动续期并触发热重载。
+- 未配置 ACME 时生成自签名证书。
+- 向服务端上报自签名证书的 SHA-256 指纹。
+
+### 配置与重载
+
+- 监听配置文件变化并自动重载。
+- 只修改单个协议实例时，仅热重载该实例的监听，其他协议保持运行。
+- 共享的核心配置变化时，走完整的实例替换流程；替换失败会回滚到旧实例。
+- 启动和重载前校验服务端下发的配置，不合法的配置不会生效。
+
+### 运维
+
+- `ppnode` 管理脚本：安装、启动、停止、重启、状态、日志、开机自启、更新、卸载。
+- 一键安装脚本支持 Debian、Ubuntu、CentOS/RHEL、Alpine、Arch Linux 和 SLES 12 及以上版本。
+- 按组件输出日志，可配置日志等级、输出文件和访问日志。
+- 可选的 pprof 端口，仅监听本机回环地址。
+- 提供 Dockerfile。
+
+## 本地开发
+
+### 安装到服务器
+
+```bash
 wget -N https://raw.githubusercontent.com/lolitia-connect/node-backend/master/scripts/install.sh && bash install.sh
 ```
 
-安装脚本支持 Debian、Ubuntu、CentOS/RHEL、Alpine、Arch Linux，以及 SLES 12 及更高版本（SLES 使用 zypper 安装依赖）。
+也可以在命令中直接给出连接参数，跳过交互式询问：
 
-A node can run multiple protocol instances at the same time. When only one protocol instance changes, the node hot-reloads that instance's listener and keeps the other protocol listeners running. Changes to shared core settings still use the safe full-core replacement path.
-
-一个节点可以同时运行多个协议实例。仅修改某个协议实例时，只热重载该实例的监听，其他协议监听保持运行；共享核心配置发生变化时，仍使用安全的整核心替换流程。
-
-## 构建
-``` bash
-go build -v -o ./output/ppnode -trimpath -ldflags "-s -w -buildid="
+```bash
+sudo bash install.sh --api-host https://panel.example.com --server-id 1 --secret-key <SECRET>
 ```
+
+`--server-id` 与 `--secret-key` 来自管理端「服务器管理」中创建的记录。安装完成后配置文件位于 `/etc/PPanel-node/config.yml`。
+
+## 常用命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `ppnode` | 显示管理菜单 |
+| `ppnode status` | 查看状态 |
+| `ppnode start` / `ppnode stop` / `ppnode restart` | 启动、停止、重启 |
+| `ppnode log` | 查看日志 |
+| `ppnode generate` | 重新生成配置文件 |
+| `ppnode update` | 更新到最新版本；`ppnode update x.x.x` 安装指定版本 |
+| `ppnode uninstall` | 卸载 |
+
+从源码构建并运行：
+
+```bash
+go build -v -o ./output/ppnode -trimpath -ldflags "-s -w -buildid="
+./output/ppnode server --config /etc/PPanel-node/config.yml
+```
+
+## 配置
+
+```yaml
+Log:
+  # 日志等级，可选: debug, info, warn(warning), error
+  Level: warn
+  # 日志输出位置，可以是文件路径，留空时使用 "stdout"（标准输出）
+  Output:
+  # 访问日志路径，例如 logs/access.log，写 none 时关闭访问日志
+  Access: none
+
+Api:
+  # 服务端 API 地址，例如 "https://api.example.com"
+  ApiHost: https://api.example.com
+  # 服务器唯一标识
+  ServerID: 1
+  # 通讯密钥，用于验证请求合法性
+  SecretKey: your-secret-key
+  # 请求超时时间（单位：秒）
+  Timeout: 30
+  # ACME 账户通知邮箱；使用 dns/http 自动签发证书时建议填写
+  ACMEEmail:
+  # 可选 ACME Directory URL，例如 Pebble 或 Let's Encrypt staging
+  ACMECADirURL:
+```
+
+除上述字段外，还可以设置 `PprofPort` 开启 pprof。以哪种协议、端口和传输方式运行，由服务端下发的节点配置决定，不在本地配置文件中设置。
+
+## 目录结构
+
+```
+node-backend/
+├── cmd/           # 命令行入口：server、version
+├── api/           # 与服务端通信的客户端和协议定义
+├── conf/          # 配置文件读取与监听
+├── core/          # xray-core 封装、各协议入站配置
+├── node/          # 节点控制器：用户同步、流量上报、证书、Mieru 节点
+├── limiter/       # 用户限速与设备数限制
+├── pkg/nowhere/   # Nowhere（NW3）协议实现
+├── common/        # 日志、流量计数等公共代码
+└── scripts/       # 安装脚本和 ppnode 管理脚本
+```
+
+## 许可证
+
+本项目采用 [MPL-2.0 许可证](LICENSE)。
