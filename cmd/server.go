@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/common"
 	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/conf"
 	"github.com/perfect-panel/ppanel-node/core"
@@ -42,6 +43,7 @@ func init() {
 }
 
 func serverHandle(_ *cobra.Command, _ []string) {
+	common.ConfigureRuntimeMemory()
 	showVersion()
 	c := conf.New()
 	err := c.LoadFromPath(config)

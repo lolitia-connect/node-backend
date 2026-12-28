@@ -364,7 +364,7 @@ func waitProtocolUser(t *testing.T, ready func() bool) {
 
 // Xray now blocks private destinations by default. Tests explicitly route only
 // loopback to this test-only outbound, retaining production's security defaults.
-func allowLoopbackForTest(t *testing.T, c *XrayCore) {
+func allowLoopbackForTest(t testing.TB, c *XrayCore) {
 	t.Helper()
 	settings := json.RawMessage(`{"finalRules":[{"action":"allow","ip":["127.0.0.0/8"]}]}`)
 	cfg, err := (&coreConf.OutboundDetourConfig{Tag: "test-loopback", Protocol: "freedom", Settings: &settings}).Build()

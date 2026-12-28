@@ -34,8 +34,17 @@
 - self/ACME 使用 ECDSA；file 读取已有证书；TLS 1.3、续期后的 reload、私钥写入和权限检查不倒退。self leaf 指纹上报与订阅客户端 pin 验证是两件事。
 - Nowhere 只实现 NW3：`nw3` ALPN、TLS certificate、`mix|tcp|udp` 和 `morph|none`；共享密钥为 panel 转换后的 32 位小写十六进制文本。不要把旧 UUID/now/1 默默当新协议。
 - 保留 [Nowhere 独立模块](../../pkg/nowhere/)与 Xray 适配器边界、许可证和来源；不要写全局 module cache。根模块 `go test .\...` 不覆盖独立 module 测试。
-- Xray replacement 固定 `wyx2685/xray-core` 的 `e087e74a1bf2`，Mieru v3.39.0；同步依赖时核对 TLS/REALITY/SS2022/TUIC/UDP 行为，不只解决编译错误。默认 MPTCP 禁用不是无法被部署配置覆盖的保证。
+- Xray replacement 固定 `wyx2685/xray-core` 的 `e087e74a1bf2`，Mieru v3.41.0；同步依赖时核对 TLS/REALITY/SS2022/TUIC/UDP 行为，不只解决编译错误。默认 MPTCP 禁用不是无法被部署配置覆盖的保证。
 - TUIC 本地传输修复、REALITY `minClientVer=0.0.0`、Freedom 的目的地址限制、Nowhere 的 UDP 数据面边界见历史台账及模块说明；不能把内核不支持的出站写成可用中继。
+
+## 自适应内存策略
+
+- Linux cgroup 上限不高于 256 MiB 时，启动设置 `GOMEMLIMIT` 为上限的 75%、将默认 `GOGC` 调到 50，并将 Xray 单连接缓冲区从 64 KiB 降到 16 KiB；128 MiB LXC 的 Go 软目标是 96 MiB。上限更高或没有 cgroup 限制时，保留 Go 默认 GC 策略和 64 KiB 缓冲区，避免固定限制造成高内存机器吞吐回退。
+- `GOMEMLIMIT` / `GOGC` 环境变量分别覆盖自动设置。`GOMEMLIMIT` 是 Go 运行时软目标而非 RSS 硬限制；协议组合、并发连接与流量仍决定实际占用。验证低内存行为时要让测试进程继承 96 MiB / GOGC 50；仅给 `go test` 主命令设该变量也会限制 vet/编译器，可能导致工具被 OOM 杀死。
+- 内存自动识别解析 `/proc/self/cgroup` 与 mountinfo，支持 Linux cgroup v1/v2 和嵌套层级，并取当前 cgroup 到挂载根之间最小的有限内存上限；宿主机上限不可见时不会主动压低 GC 或连接缓冲区。
+- 真实 Docker cgroup v2 验证：128 MiB 返回 Go 软目标 96 MiB、GOGC 50、Xray 缓冲 16 KiB；512 MiB 保留默认 GC / 64 KiB 缓冲。生产镜像构建成功，镜像内 `ppnode version` 在 128 MiB 限制下正常。
+- VLESS/TCP loopback echo benchmark（同一个静态 Go 测试二进制，256 KiB/轮，单连接，三次各 5 秒，AMD EPYC 7542；并非 WAN 或并发容量压测）：128 MiB + 16 KiB 中位数 702.22 MB/s；128 MiB + 64 KiB 控制组 709.76 MB/s（低 1.1%）；512 MiB + 默认 64 KiB 为 722.10 MB/s（低 2.8%）。测试区间 CPU 约 95–100%，结果受 CPU/调度波动影响。
+- 同一低内存基准的 `memory.current` 每秒采样峰值：16 KiB 约 19.62 MiB，64 KiB 控制组约 21.45 MiB；两组无 OOM。采样不是内核完整运行期间的 memory.peak，也不代表多连接峰值；对实际并发上线容量需按目标连接数另测。
 
 ## 文档和最小验证
 

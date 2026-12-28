@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/common"
 	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/common/task"
 	"github.com/perfect-panel/ppanel-node/conf"
@@ -160,7 +161,8 @@ func getCore(c *conf.Conf, serverconfig *panel.ServerConfigResponse) (*core.Inst
 		ConnectionIdle: proto.Uint32(120),
 		UplinkOnly:     proto.Uint32(2),
 		DownlinkOnly:   proto.Uint32(4),
-		BufferSize:     proto.Int32(64),
+		// Size per-connection buffers to the available cgroup memory budget.
+		BufferSize: proto.Int32(common.XrayConnectionBufferSizeKB()),
 	}
 	corePolicyConfig := &coreConf.PolicyConfig{}
 	corePolicyConfig.Levels = map[uint32]*coreConf.Policy{0: levelPolicyConfig}
