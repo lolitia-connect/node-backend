@@ -25,6 +25,9 @@ type Controller struct {
 	aliveMap                map[int]int
 	localDeviceLimits       bool
 	info                    *panel.NodeInfo
+	initialUserList         []panel.UserInfo
+	initialAliveMap         map[int]int
+	initialDownlinkSnapshot bool
 	userListMonitorPeriodic *task.Task
 	onlinePeriodic          *task.Task
 	renewCertPeriodic       *task.Task
@@ -63,17 +66,21 @@ func (c *Controller) Prepare() error {
 		}
 	}
 
-	// Update user
-	c.userList, err = c.apiClient.GetUserList(context.Background())
-	if err != nil {
-		return fmt.Errorf("get user list error: %s", err)
-	}
-	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
-	if errors.Is(err, panel.ErrDeviceAPIUnsupported) {
-		c.localDeviceLimits = true
-		c.aliveMap = make(map[int]int)
-	} else if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
+	if c.initialDownlinkSnapshot {
+		c.userList = append([]panel.UserInfo(nil), c.initialUserList...)
+		c.aliveMap = cloneAliveMap(c.initialAliveMap)
+	} else {
+		c.userList, err = c.apiClient.GetUserList(context.Background())
+		if err != nil {
+			return fmt.Errorf("get user list error: %s", err)
+		}
+		c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
+		if errors.Is(err, panel.ErrDeviceAPIUnsupported) {
+			c.localDeviceLimits = true
+			c.aliveMap = make(map[int]int)
+		} else if err != nil {
+			return fmt.Errorf("failed to get user alive list: %s", err)
+		}
 	}
 	if usesTLSCertificate(c.info) && !selfCertificate {
 		err = c.requestCert()

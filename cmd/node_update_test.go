@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -67,6 +69,41 @@ func TestStageNodeUpdateKeepsPreviousBinaryUntilCommit(t *testing.T) {
 	}
 	if _, err := os.Stat(nodeUpdateMarkerPath(executable)); !os.IsNotExist(err) {
 		t.Fatalf("pending marker remains after rollback: %v", err)
+	}
+}
+
+func TestFailedStartupExecutesRestoredBinaryAndRetainsUnsentResult(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("self-update requires Linux exec")
+	}
+	if os.Getenv("PPNODE_TEST_FAILED_START") == "1" {
+		config = filepath.Join(filepath.Dir(os.Args[0]), "missing.yml")
+		serverHandle(nil, nil)
+		t.Fatal("failed startup returned without executing the restored binary")
+	}
+	testBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "ppnode")
+	if err := copyNodeExecutable(testBinary, path); err != nil {
+		t.Fatal(err)
+	}
+	marker := &pendingNodeUpdate{Nonce: "rollback", Version: version, BackupPath: path + ".previous"}
+	if err := writePendingNodeUpdate(path, marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker.BackupPath, []byte("#!/bin/sh\necho restored-binary-running\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), path, "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "PPNODE_TEST_FAILED_START=1")
+	if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("restored-binary-running")) {
+		t.Fatalf("restored binary did not start: %v: %s", err, output)
+	}
+	pending, err := readPendingNodeUpdate(path)
+	if err != nil || pending == nil || !pending.StartupFailed || pending.Nonce != marker.Nonce {
+		t.Fatalf("failure receipt lost during rollback: %+v, %v", pending, err)
 	}
 }
 

@@ -21,63 +21,91 @@ import (
 )
 
 const (
-	nodeUpdateCheckInterval = 30 * time.Second
-	maxNodeUpdateArchive    = 256 << 20
-	maxNodeUpdateBinary     = 128 << 20
+	nodeUpdateReconnectMax = 30 * time.Second
+	nodeUpdateReportRetry  = 5 * time.Second
+	nodeUpdatePollInterval = 30 * time.Second
+	maxNodeUpdateArchive   = 256 << 20
+	maxNodeUpdateBinary    = 128 << 20
 )
 
 var errInstallInProgress = errors.New("ppnode installation in progress")
 
 type pendingNodeUpdate struct {
-	Nonce      string `json:"nonce"`
-	Version    string `json:"version"`
-	BackupPath string `json:"backup_path"`
+	Nonce         string `json:"nonce"`
+	Version       string `json:"version"`
+	BackupPath    string `json:"backup_path"`
+	StartupFailed bool   `json:"startup_failed,omitempty"`
 }
 
-func runNodeUpdateLoop(ctx context.Context, client *panel.ServerClient, restartReady chan<- *pendingNodeUpdate) {
-	ticker := time.NewTicker(nodeUpdateCheckInterval)
-	defer ticker.Stop()
-	var report *panel.NodeUpdateReport
-	var marker *pendingNodeUpdate
+// Both transports feed one worker. A download or a pending HTTP acknowledgement
+// must not block the stream reader, and a replay must not reinstall the same nonce.
+func runNodeUpdates(ctx context.Context, client *panel.ServerClient, restartReady chan<- *pendingNodeUpdate, commands <-chan panel.NodeUpdateCommand) {
 	for {
-		if report != nil {
-			err := client.ReportNodeUpdate(ctx, *report)
-			if err == nil || errors.Is(err, panel.ErrNodeUpdateCommandChanged) {
-				if marker != nil {
-					if cleanupErr := finishPendingNodeUpdate(marker); cleanupErr != nil {
-						logx.Component("update").WithError(cleanupErr).Error("清理节点更新备份失败")
-					} else {
-						logx.Component("update").WithField("version", marker.Version).Info("节点更新已确认")
-					}
-				}
-				report, marker = nil, nil
-			} else {
-				logx.Component("update").WithError(err).Warn("上报节点更新结果失败，将重试")
-			}
-		} else {
-			var restart bool
-			report, marker, restart = checkNodeUpdate(ctx, client)
-			if restart {
-				select {
-				case restartReady <- marker:
-					return
-				case <-ctx.Done():
-					if err := rollbackPendingNodeUpdate(marker); err != nil {
-						logx.Component("update").WithError(err).Error("恢复被取消的节点更新失败")
-					}
-					return
-				}
-			}
-		}
+		var command panel.NodeUpdateCommand
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case command = <-commands:
+		}
+		var report *panel.NodeUpdateReport
+		var marker *pendingNodeUpdate
+		for report == nil {
+			var restarting bool
+			report, marker, restarting = handleNodeUpdateCommand(ctx, command, restartReady)
+			if restarting || (report == nil && !waitNodeUpdateRetry(ctx, nodeUpdateReportRetry)) {
+				return
+			}
+		}
+		for attempt := 1; ; attempt++ {
+			err := client.ReportNodeUpdate(ctx, *report)
+			if err == nil || errors.Is(err, panel.ErrNodeUpdateCommandChanged) {
+				break
+			}
+			if attempt == 3 {
+				logx.Component("update").WithError(err).Warn("节点更新结果暂未送达，将重试")
+			}
+			if !waitNodeUpdateRetry(ctx, nodeUpdateReportRetry) {
+				return
+			}
+		}
+		if marker != nil {
+			if err := finishPendingNodeUpdate(marker); err != nil {
+				logx.Component("update").WithError(err).Error("清理节点更新备份失败")
+			} else if !marker.StartupFailed {
+				logx.Component("update").WithField("version", marker.Version).Info("节点更新已确认")
+			}
 		}
 	}
 }
 
-func checkNodeUpdate(ctx context.Context, client *panel.ServerClient) (*panel.NodeUpdateReport, *pendingNodeUpdate, bool) {
+func handleNodeUpdateCommand(ctx context.Context, command panel.NodeUpdateCommand, restartReady chan<- *pendingNodeUpdate) (*panel.NodeUpdateReport, *pendingNodeUpdate, bool) {
+	report, marker, restart := checkNodeUpdate(ctx, command)
+	if !restart {
+		return report, marker, false
+	}
+	select {
+	case restartReady <- marker:
+		return nil, nil, true
+	case <-ctx.Done():
+		if rollbackErr := rollbackPendingNodeUpdate(marker); rollbackErr != nil {
+			logx.Component("update").WithError(rollbackErr).Error("恢复被取消的节点更新失败")
+		}
+		return nil, nil, true
+	}
+}
+
+func waitNodeUpdateRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func checkNodeUpdate(ctx context.Context, command panel.NodeUpdateCommand) (*panel.NodeUpdateReport, *pendingNodeUpdate, bool) {
 	executable, err := os.Executable()
 	if err != nil {
 		logx.Component("update").WithError(err).Error("获取节点程序路径失败")
@@ -94,6 +122,12 @@ func checkNodeUpdate(ctx context.Context, client *panel.ServerClient) (*panel.No
 		return nil, nil, false
 	}
 	if pending != nil {
+		if pending.Nonce != command.Nonce {
+			return nil, nil, false
+		}
+		if pending.StartupFailed {
+			return startupFailureReport(pending), pending, false
+		}
 		if pending.Version != version {
 			if err := rollbackPendingNodeUpdate(pending); err != nil {
 				logx.Component("update").WithError(err).Error("恢复版本不匹配的节点更新失败")
@@ -107,16 +141,8 @@ func checkNodeUpdate(ctx context.Context, client *panel.ServerClient) (*panel.No
 	if _, err := os.Stat(executable + ".installing"); err == nil {
 		return nil, nil, false
 	}
-	command, err := client.GetNodeUpdateCommand(ctx)
-	if err != nil {
-		logx.Component("update").WithError(err).Warn("获取节点更新指令失败")
-		return nil, nil, false
-	}
-	if command == nil {
-		return nil, nil, false
-	}
 	if command.Nonce == "" {
-		logx.Component("update").Error("收到缺少 nonce 的节点更新指令")
+		logx.Component("update").Error("收到缺少 nonce 的节点更新事件")
 		return nil, nil, false
 	}
 	if command.Version != "latest" {
@@ -137,6 +163,13 @@ func checkNodeUpdate(ctx context.Context, client *panel.ServerClient) (*panel.No
 		return &panel.NodeUpdateReport{Nonce: command.Nonce, Status: status, Version: version}, nil, false
 	}
 	return nil, pending, true
+}
+
+func startupFailureReport(marker *pendingNodeUpdate) *panel.NodeUpdateReport {
+	return &panel.NodeUpdateReport{
+		Nonce: marker.Nonce, Status: "FAILED", Version: marker.Version,
+		Error: "updated node failed during startup",
+	}
 }
 
 func failedNodeUpdateReport(nonce string, err error) *panel.NodeUpdateReport {

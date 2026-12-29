@@ -22,7 +22,19 @@ type Node struct {
 	pushInterval   time.Duration
 }
 
+func cloneAliveMap(alive map[int]int) map[int]int {
+	copy := make(map[int]int, len(alive))
+	for id, count := range alive {
+		copy[id] = count
+	}
+	return copy
+}
+
 func New(core *vCore.XrayCore, config *conf.Conf, serverconfig *panel.ServerConfigResponse) (*Node, error) {
+	return NewWithVersion(core, config, serverconfig, "")
+}
+
+func NewWithVersion(core *vCore.XrayCore, config *conf.Conf, serverconfig *panel.ServerConfigResponse, version string) (*Node, error) {
 	node := &Node{
 		controllers: make([]*Controller, 0, len(*serverconfig.Data.Protocols)),
 		traffic:     newTrafficQueue(),
@@ -69,6 +81,7 @@ func New(core *vCore.XrayCore, config *conf.Conf, serverconfig *panel.ServerConf
 		if err != nil {
 			return nil, err
 		}
+		p.Version = version
 		if nodeconfig.Type == "mieru" {
 			controller := NewMieruController(config, p, n)
 			controller.traffic = node.traffic

@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -13,15 +14,7 @@ import (
 )
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
-	// fetch user list task
-	c.userListMonitorPeriodic = &task.Task{
-		Name:     "userListMonitor",
-		Interval: time.Duration(node.PullInterval) * time.Second,
-		Execute:  c.userListMonitor,
-		ReloadCh: c.server.ReloadCh,
-	}
-	_ = c.userListMonitorPeriodic.Start(false)
-	logx.Node(c.tag).Info("用户列表监控任务已启动")
+	c.SetUserListPolling(true)
 	// Lease renewals must not wait behind retries of failed traffic reports.
 	c.onlinePeriodic = &task.Task{
 		Name: "reportOnline", Interval: time.Duration(min(max(node.PushInterval, 1), 60)) * time.Second,
@@ -62,47 +55,55 @@ func usesTLSCertificate(node *panel.NodeInfo) bool {
 }
 
 func (c *Controller) userListMonitor(ctx context.Context) (err error) {
-	// get user info
 	newU, err := c.apiClient.GetUserList(ctx)
 	if err != nil {
 		logx.Xray(c.tag).WithError(err).Error("获取用户列表失败")
 		return nil
 	}
-	// get user alive
 	if !c.localDeviceLimits {
 		newA, err := c.apiClient.GetUserAlive(ctx)
 		if err != nil {
 			logx.Node(c.tag).WithError(err).Error("获取在线列表失败")
 		}
 		if newA != nil {
-			c.limiter.UpdateAliveList(newA)
+			c.ApplyAliveSnapshot(newA)
 		}
 	}
-	// update user list
-	// newU == nil indicates 304 Not Modified; empty slice means the list is empty
-	if newU == nil {
+	return c.ApplyUserSnapshot(newU)
+}
+
+func (c *Controller) ApplyAliveSnapshot(alive map[int]int) {
+	if c == nil || c.limiter == nil || c.localDeviceLimits {
+		return
+	}
+	c.aliveMap = cloneAliveMap(alive)
+	c.limiter.UpdateAliveList(c.aliveMap)
+	logx.Node(c.tag).WithField("user_count", len(c.aliveMap)).Debug("在线设备列表已更新")
+}
+
+func (c *Controller) ApplyUserSnapshot(newU []panel.UserInfo) error {
+	if c == nil || newU == nil {
 		return nil
 	}
 	deleted, added := compareUserList(c.userList, newU)
 	if len(deleted) > 0 {
 		c.collectTraffic(0)
 		// have deleted users
-		err = c.server.DelUsers(deleted, c.tag, c.info)
-		if err != nil {
-			logx.Xray(c.tag).WithError(err).Error("删除用户失败")
-			return nil
+		if err := c.server.DelUsers(deleted, c.tag, c.info); err != nil {
+			c.apiClient.ResetUserETag()
+			return fmt.Errorf("删除用户失败: %w", err)
 		}
 	}
 	if len(added) > 0 {
 		// have added users
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
+		_, err := c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			NodeInfo: c.info,
 			Users:    added,
 		})
 		if err != nil {
-			logx.Xray(c.tag).WithError(err).Error("添加用户失败")
-			return nil
+			c.apiClient.ResetUserETag()
+			return fmt.Errorf("添加用户失败: %w", err)
 		}
 	}
 	if len(added) > 0 || len(deleted) > 0 {

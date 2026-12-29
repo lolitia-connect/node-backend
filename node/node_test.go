@@ -36,14 +36,21 @@ func TestNewKeepsMultipleProtocolInstancesAndMieru(t *testing.T) {
 		{ID: "2", Type: "vless", Enable: true, Port: 8443, Transport: "tcp"},
 		{ID: "1", Type: "mieru", Enable: true, Port: 8444, Transport: "tcp"},
 	}
-	node, err := New(nil, conf.New(), &panel.ServerConfigResponse{Data: &panel.Data{Protocols: &protocols}})
+	const version = "v1.3.0-rc.1"
+	node, err := NewWithVersion(nil, conf.New(), &panel.ServerConfigResponse{Data: &panel.Data{Protocols: &protocols}}, version)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(node.controllers) != 2 || len(node.mieruNodes) != 1 {
 		t.Fatalf("controllers = %d, mieru = %d", len(node.controllers), len(node.mieruNodes))
 	}
+	if node.mieruNodes[0].apiClient.Version != version {
+		t.Error("missing running version on Mieru status client")
+	}
 	for index, controller := range node.controllers {
+		if controller.apiClient.Version != version {
+			t.Error("missing running version on Xray status client")
+		}
 		if got := controller.apiClient.Client.QueryParam.Get("protocol_id"); got != protocols[index].ID {
 			t.Fatalf("protocol_id = %q, want %q", got, protocols[index].ID)
 		}

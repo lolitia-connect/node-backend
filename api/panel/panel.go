@@ -3,12 +3,12 @@ package panel
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-resty/resty/v2"
-	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/conf"
 )
 
@@ -21,6 +21,7 @@ type NodeClient struct {
 	NodeType    string
 	ProtocolID  string
 	NodeId      int
+	Version     string
 	UseProtobuf bool
 	userEtag    string
 	UserList    *UserListBody
@@ -37,6 +38,25 @@ type ServerClient struct {
 	useJSONConfig    bool
 }
 
+// The query string in http.Client errors contains the server secret.
+func requestError(err error) error {
+	if e, ok := errors.AsType[*url.Error](err); ok {
+		return e.Err
+	}
+	return err
+}
+
+func redactRequestURL(_ *resty.Request, err error) {
+	if e, ok := errors.AsType[*url.Error](err); ok {
+		e.URL, _, _ = strings.Cut(e.URL, "?")
+	}
+}
+
+func (c *ServerClient) ResetConfigCache() {
+	c.ServerConfigEtag = ""
+	c.responseBodyHash = ""
+}
+
 func NewNodeClient(c *conf.NodeApiConfig) (*NodeClient, error) {
 	client := resty.New()
 	client.SetRetryCount(0)
@@ -45,11 +65,7 @@ func NewNodeClient(c *conf.NodeApiConfig) (*NodeClient, error) {
 	} else {
 		client.SetTimeout(30 * time.Second)
 	}
-	client.OnError(func(req *resty.Request, err error) {
-		if v, ok := errors.AsType[*resty.ResponseError](err); ok {
-			logx.Component("panel").WithError(v.Err).Error("面板请求失败")
-		}
-	})
+	client.OnError(redactRequestURL)
 	client.SetBaseURL(c.APIHost)
 	// Check node type
 	c.NodeType = strings.ToLower(c.NodeType)
@@ -98,11 +114,7 @@ func NewServerClient(c *conf.ServerApiConfig) *ServerClient {
 	} else {
 		client.SetTimeout(30 * time.Second)
 	}
-	client.OnError(func(req *resty.Request, err error) {
-		if v, ok := errors.AsType[*resty.ResponseError](err); ok {
-			logx.Component("panel").WithError(v.Err).Error("面板请求失败")
-		}
-	})
+	client.OnError(redactRequestURL)
 	client.SetBaseURL(c.ApiHost)
 	client.SetQueryParams(map[string]string{
 		"secret_key": c.SecretKey,

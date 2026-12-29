@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
 	"github.com/perfect-panel/ppanel-node/conf"
@@ -107,6 +108,46 @@ func TestServerClientFallsBackToJSON(t *testing.T) {
 	}
 	if response.UseProtobuf {
 		t.Fatal("UseProtobuf = true, want JSON fallback")
+	}
+}
+
+func TestNodeStatusHeadersAndSampleTime(t *testing.T) {
+	for _, binary := range []bool{false, true} {
+		client, err := NewNodeClient(&conf.NodeApiConfig{APIHost: "https://panel.example", NodeType: "vless", ProtocolID: "a", UseProtobuf: binary})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.Version = "v1.3.0-rc.1"
+		before := time.Now().UnixMilli()
+		client.Client.SetTransport(admissionTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/v1/server/status" || req.URL.Query().Get("protocol_id") != "a" {
+				t.Error("status did not target the configured instance")
+			}
+			if req.Header.Get("X-Node-Version") != client.Version || req.Header.Get("X-Node-Uptime") != "86401" {
+				t.Errorf("missing runtime metadata (protobuf=%t)", binary)
+			}
+			var sampledAt int64
+			if binary {
+				var status serverv1.PushServerStatusRequest
+				if err := proto.Unmarshal(readRequestBody(t, req), &status); err != nil {
+					t.Fatal(err)
+				}
+				sampledAt = status.UpdatedAt
+			} else {
+				var status ServerPushStatusRequest
+				if err := json.NewDecoder(req.Body).Decode(&status); err != nil {
+					t.Fatal(err)
+				}
+				sampledAt = status.UpdatedAt
+			}
+			if sampledAt < before || sampledAt > time.Now().UnixMilli() {
+				t.Errorf("unexpected sample timestamp %d", sampledAt)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"code":200}`)), Request: req}, nil
+		}))
+		if err := client.ReportNodeStatusContext(t.Context(), &NodeStatus{Uptime: 86401}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

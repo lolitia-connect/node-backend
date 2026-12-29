@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -31,10 +32,15 @@ func TestServerClientUpdateHTTPAPI(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == nodeUpdateCommandPath:
 			if r.Header.Get("Accept") != "application/json" {
-				t.Fatalf("expected JSON Accept header, got %q", r.Header.Get("Accept"))
+				t.Fatalf("expected JSON fallback Accept header, got %q", r.Header.Get("Accept"))
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"nonce":"nonce-1","version":"latest"}}`))
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"nonce":"nonce-fallback","version":"latest"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == nodeUpdateEventsPath:
+			if r.Header.Get("Accept") != "text/event-stream" {
+				t.Fatalf("expected SSE Accept header, got %q", r.Header.Get("Accept"))
+			}
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			_, _ = w.Write([]byte(": keep-alive\n\ndata: {\"nonce\":\"nonce-1\",\"version\":\"latest\"}\n\n"))
 		case r.Method == http.MethodPost && r.URL.Path == nodeUpdateReportPath:
 			if err := json.NewDecoder(r.Body).Decode(&gotReport); err != nil {
 				t.Fatal(err)
@@ -47,12 +53,23 @@ func TestServerClientUpdateHTTPAPI(t *testing.T) {
 	defer server.Close()
 
 	client := NewServerClient(&conf.ServerApiConfig{ApiHost: server.URL, ServerId: 7, SecretKey: "node-secret"})
-	command, err := client.GetNodeUpdateCommand(context.Background())
+	var command NodeUpdateCommand
+	err := client.StreamNodeUpdateCommands(context.Background(), func(received NodeUpdateCommand) error {
+		command = received
+		return nil
+	})
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("StreamNodeUpdateCommands() error = %v, want EOF after fixture closes", err)
+	}
+	if command.Nonce != "nonce-1" || command.Version != "latest" {
+		t.Fatalf("unexpected command: %+v", command)
+	}
+	fallback, err := client.GetNodeUpdateCommand(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if command == nil || command.Nonce != "nonce-1" || command.Version != "latest" {
-		t.Fatalf("unexpected command: %+v", command)
+	if fallback == nil || fallback.Nonce != "nonce-fallback" || fallback.Version != "latest" {
+		t.Fatalf("unexpected fallback command: %+v", fallback)
 	}
 	if err := client.ReportNodeUpdate(context.Background(), NodeUpdateReport{
 		Nonce: "nonce-1", Status: "SUCCESS", Version: "v2",

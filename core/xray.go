@@ -39,6 +39,7 @@ type XrayCore struct {
 	sharedConfig                panel.Data
 	useProtobuf                 bool
 	serverConfigMonitorPeriodic *task.Task
+	serverConfigPullInterval    time.Duration
 	access                      sync.Mutex
 	Server                      *core.Instance
 	LimiterManager              *limiter.Manager
@@ -195,12 +196,29 @@ func (c *XrayCore) startTasks(serverconfig *panel.ServerConfigResponse) {
 	if pullinverval <= 0 {
 		pullinverval = 60
 	}
-	c.serverConfigMonitorPeriodic = &task.Task{
-		Interval: time.Duration(pullinverval) * time.Second,
-		Execute:  c.ServerConfigMonitor,
-		ReloadCh: c.ReloadCh,
+	c.serverConfigPullInterval = time.Duration(pullinverval) * time.Second
+	c.SetServerConfigPolling(true)
+}
+
+func (c *XrayCore) SetServerConfigPolling(enabled bool) {
+	if c == nil {
+		return
 	}
-	_ = c.serverConfigMonitorPeriodic.Start(false)
+	if enabled {
+		if c.serverConfigMonitorPeriodic == nil && c.serverConfigPullInterval > 0 {
+			c.serverConfigMonitorPeriodic = &task.Task{
+				Name: "serverConfigMonitor", Interval: c.serverConfigPullInterval,
+				Execute: c.ServerConfigMonitor, ReloadCh: c.ReloadCh,
+			}
+			_ = c.serverConfigMonitorPeriodic.Start(false)
+		}
+		return
+	}
+	if c.serverConfigMonitorPeriodic != nil {
+		c.serverConfigMonitorPeriodic.Close()
+		c.serverConfigMonitorPeriodic = nil
+		c.Client.ResetConfigCache()
+	}
 }
 
 func (c *XrayCore) ServerConfigMonitor(ctx context.Context) (err error) {

@@ -2,6 +2,15 @@
 
 > **当前入口（2026-11-20）**：[台账索引](./sync-diffs/README.md) → [当前定制说明](./sync-diffs/v1.2.0-local-2026-11-20.md) / [完整本地差异索引](./sync-diffs/v1.2.0-local-2026-11-20.files.md) → [开发约束](./prompts/current-customizations.md)。历史同步与全路径对照见 [v1.1.5 → v1.2.0](./sync-diffs/v1.1.5-to-v1.2.0.md)。保留本文件作为旧链接兼容入口；以下 11 月 14 日、10 月 5 日段落是历史证据，不是当前能力清单。
 
+## 运行状态上报（JSON / Protobuf）
+
+`POST /v1/server/status` 保持原有实例选择、鉴权和负载正文（`updated_at` 为 Unix 毫秒）。
+[状态客户端](../api/panel/node.go)仅在此请求上附加 `X-Node-Version` 和 `X-Node-Uptime`。
+前者来自 [cmd.version](../cmd/version.go)，启动和重载都传给 Xray 与 Mieru，不取自更新回执；后者来自
+[host.Uptime](../common/serverstatus/serverstatus.go)，为十进制系统运行秒数，不是进程存活时间。
+反向代理应透传这两个头和原有的 `X-Node-Certificate-SHA256`。旧面板可以忽略新头；缺少新头时，
+新面板仍接收负载，管理端 `status.version` 和 `status.uptime` 分别为 `""` 和 `0`。
+
 ## Panel re-sync reconciliation (2026-11-19): backend now at v1.21.7
 
 这段对账在 11 月 19 日执行；11 月 20 日归档时校正措辞和版本边界。node 产品 HEAD 仍是 `55e8776`，本轮初次检查已有未提交的本文件，不能笼统声称当前工作树 clean。backend 当前固定为 `57973bf2`（本地同步落点 `34fd88c8`、官方目标 v1.21.7）；先前引用的 `dc46571f` 是较早快照。11 月 20 日 00:38 +08:00 检查相关路由、device handler、NW3 用户转换与 pin 模型/逻辑未相对该 backend HEAD 改动，但其余工作树另有并行内容。

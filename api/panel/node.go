@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"strconv"
 	"time"
 
 	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
@@ -39,33 +40,23 @@ func (c *NodeClient) ReportNodeStatus(nodeStatus *NodeStatus) (err error) {
 }
 
 func (c *NodeClient) ReportNodeStatusContext(ctx context.Context, nodeStatus *NodeStatus) error {
-	if c.UseProtobuf {
-		return c.reportNodeStatusProtobuf(ctx, nodeStatus)
-	}
-	p := "/v1/server/status"
-	status := ServerPushStatusRequest{
-		Cpu:       nodeStatus.CPU,
-		Mem:       nodeStatus.Mem,
-		Disk:      nodeStatus.Disk,
-		UpdatedAt: time.Now().UnixMilli(),
-	}
-	r, err := c.Client.R().SetContext(ctx).SetBody(status).ForceContentType("application/json").Post(p)
-	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %v", path.Join(c.APIHost+p), err.Error())
-	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
-}
-
-func (c *NodeClient) reportNodeStatusProtobuf(ctx context.Context, nodeStatus *NodeStatus) error {
 	const p = "/v1/server/status"
-	request := c.Client.R().SetContext(ctx)
-	if err := setProtobufRequestBody(request, &serverv1.PushServerStatusRequest{
-		Cpu:       nodeStatus.CPU,
-		Mem:       nodeStatus.Mem,
-		Disk:      nodeStatus.Disk,
-		UpdatedAt: time.Now().UnixMilli(),
-	}); err != nil {
-		return err
+	request := c.Client.R().SetContext(ctx).
+		SetHeader("X-Node-Uptime", strconv.FormatUint(nodeStatus.Uptime, 10))
+	if c.Version != "" {
+		request.SetHeader("X-Node-Version", c.Version)
+	}
+	sampledAt := time.Now().UnixMilli()
+	if c.UseProtobuf {
+		if err := setProtobufRequestBody(request, &serverv1.PushServerStatusRequest{
+			Cpu: nodeStatus.CPU, Mem: nodeStatus.Mem, Disk: nodeStatus.Disk, UpdatedAt: sampledAt,
+		}); err != nil {
+			return err
+		}
+	} else {
+		request.SetBody(ServerPushStatusRequest{
+			Cpu: nodeStatus.CPU, Mem: nodeStatus.Mem, Disk: nodeStatus.Disk, UpdatedAt: sampledAt,
+		}).ForceContentType("application/json")
 	}
 	r, err := request.Post(p)
 	if err != nil {

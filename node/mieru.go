@@ -29,14 +29,16 @@ import (
 
 // MieruController manages a mieru proxy node, parallel to XrayController.
 type MieruController struct {
-	mux       *protocol.Mux
-	socks5Srv *socks5.Server
-	tag       string
-	info      *panel.NodeInfo
-	config    *conf.Conf
-	apiClient *panel.NodeClient
-	userList  []panel.UserInfo
-	userIDs   map[string]int
+	mux                     *protocol.Mux
+	socks5Srv               *socks5.Server
+	tag                     string
+	info                    *panel.NodeInfo
+	config                  *conf.Conf
+	apiClient               *panel.NodeClient
+	userList                []panel.UserInfo
+	userIDs                 map[string]int
+	initialUserList         []panel.UserInfo
+	initialDownlinkSnapshot bool
 
 	userListMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
@@ -79,12 +81,16 @@ func (c *MieruController) Prepare() error {
 	if c.prepared {
 		return nil
 	}
-	users, err := c.apiClient.GetUserList(context.Background())
-	if err != nil {
-		return fmt.Errorf("mieru %s: get user list: %w", c.tag, err)
+	if c.initialDownlinkSnapshot {
+		c.userList = append([]panel.UserInfo(nil), c.initialUserList...)
+	} else {
+		users, err := c.apiClient.GetUserList(context.Background())
+		if err != nil {
+			return fmt.Errorf("mieru %s: get user list: %w", c.tag, err)
+		}
+		c.userList = users
 	}
-	c.userList = users
-	c.updateUserIDs(buildMieruUserIDs(users))
+	c.updateUserIDs(buildMieruUserIDs(c.userList))
 	c.prepared = true
 	return nil
 }
@@ -227,11 +233,7 @@ func (c *MieruController) Stop() error {
 
 // startTasks starts periodic tasks for user list monitoring and traffic reporting.
 func (c *MieruController) startTasks() {
-	c.userListMonitorPeriodic = &task.Task{
-		Name:     "mieruUserListMonitor",
-		Interval: time.Duration(c.info.PullInterval) * time.Second,
-		Execute:  c.userListMonitor,
-	}
+	c.startUserListMonitor()
 	c.userReportPeriodic = &task.Task{
 		Name:     "mieruReportUserTraffic",
 		Interval: time.Duration(c.info.PushInterval) * time.Second,
@@ -241,24 +243,36 @@ func (c *MieruController) startTasks() {
 		Name: "mieruReportOnline", Interval: time.Duration(min(max(c.info.PushInterval, 1), 60)) * time.Second,
 		Execute: c.reportOnline,
 	}
-	_ = c.userListMonitorPeriodic.Start(false)
-	logx.Mieru(c.tag).Info("mieru 用户列表监控任务已启动")
 	_ = c.userReportPeriodic.Start(false)
 	logx.Mieru(c.tag).Info("mieru 用户流量报告任务已启动")
 	_ = c.onlinePeriodic.Start(false)
 }
 
 // userListMonitor periodically fetches the user list from the panel and updates mieru users.
+func (c *MieruController) newUserListMonitorTask() *task.Task {
+	interval := time.Duration(max(c.info.PullInterval, 1)) * time.Second
+	return &task.Task{Name: "mieruUserListMonitor", Interval: interval, Execute: c.userListMonitor}
+}
+
+func (c *MieruController) startUserListMonitor() {
+	c.userListMonitorPeriodic = c.newUserListMonitorTask()
+	_ = c.userListMonitorPeriodic.Start(false)
+	logx.Mieru(c.tag).Info("mieru 用户列表监控任务已启动")
+}
+
 func (c *MieruController) userListMonitor(ctx context.Context) error {
 	newU, err := c.apiClient.GetUserList(ctx)
 	if err != nil {
 		logx.Mieru(c.tag).WithError(err).Error("mieru: get user list failed")
 		return nil
 	}
-	if newU == nil {
-		return nil // 304 Not Modified
-	}
+	return c.ApplyUserSnapshot(newU)
+}
 
+func (c *MieruController) ApplyUserSnapshot(newU []panel.UserInfo) error {
+	if newU == nil {
+		return nil
+	}
 	userIDs := buildMieruUserIDs(newU)
 	c.mu.Lock()
 	if !c.running {

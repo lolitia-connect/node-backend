@@ -63,7 +63,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	restartRequested := false
 	var updateClient *panel.ServerClient
 	defer func() {
-		if pendingUpdate == nil {
+		if pendingUpdate == nil || pendingUpdate.StartupFailed {
 			return
 		}
 		if restartRequested {
@@ -75,19 +75,29 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		} else if startupComplete {
 			return
 		}
+		reported := false
 		if updateClient != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := updateClient.ReportNodeUpdate(ctx, panel.NodeUpdateReport{
-				Nonce: pendingUpdate.Nonce, Status: "FAILED", Version: version,
-				Error: "updated node failed during startup",
-			})
+			err := updateClient.ReportNodeUpdate(ctx, *startupFailureReport(pendingUpdate))
 			cancel()
-			if err != nil && !errors.Is(err, panel.ErrNodeUpdateCommandChanged) {
-				logx.Component("update").WithError(err).Error("上报启动失败的更新结果失败")
-			}
+			reported = err == nil || errors.Is(err, panel.ErrNodeUpdateCommandChanged)
 		}
+		_, backupErr := os.Stat(pendingUpdate.BackupPath)
 		if err := rollbackPendingNodeUpdate(pendingUpdate); err != nil {
 			logx.Component("update").WithError(err).Error("恢复旧节点版本失败")
+			return
+		}
+		if !reported {
+			// Retry the failure receipt after rollback, not the failed installation.
+			pendingUpdate.StartupFailed = true
+			if err := writePendingNodeUpdate(executable, pendingUpdate); err != nil {
+				logx.Component("update").WithError(err).Error("保存更新失败回执失败")
+			}
+		}
+		if backupErr == nil {
+			if err := execNodeBinary(executable); err != nil {
+				logx.Component("update").WithError(err).Error("重启旧节点版本失败")
+			}
 		}
 	}()
 
@@ -120,7 +130,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 	p := panel.NewServerClient(&c.ApiConfig)
 	updateClient = p
-	if pendingUpdate != nil && pendingUpdate.Version != version {
+	if pendingUpdate != nil && !pendingUpdate.StartupFailed && pendingUpdate.Version != version {
 		logx.Component("update").WithFields(map[string]interface{}{
 			"expected_version": pendingUpdate.Version,
 			"running_version":  version,
@@ -132,6 +142,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		logx.Component("server").WithError(err).Error("获取服务端配置失败")
 		return
 	}
+	var latestDownlinkSnapshot *panel.ServerDownlinkSnapshot
 	if err := core.ValidateServerConfig(serverconfig); err != nil {
 		logx.Component("server").WithError(err).Error("服务端配置校验失败")
 		return
@@ -145,7 +156,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		return
 	}
 	defer func() { _ = xraycore.Close() }()
-	nodes, err := node.New(xraycore, c, serverconfig)
+	nodes, err := node.NewWithVersion(xraycore, c, serverconfig, version)
 	if err != nil {
 		logx.Component("server").WithError(err).Error("获取节点配置失败")
 		return
@@ -189,10 +200,18 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			logx.Component("update").WithError(err).Error("通知管理脚本启动完成失败")
 		}
 	}
-	updateCtx, cancelUpdates := context.WithCancel(context.Background())
-	defer cancelUpdates()
-	updateReady := make(chan *pendingNodeUpdate, 1)
-	go runNodeUpdateLoop(updateCtx, p, updateReady)
+	updateReady := make(chan *pendingNodeUpdate)
+	downlinkEvents := make(chan downlinkDelivery)
+	stopDownlink := startDownlink(p, pendingUpdate, updateReady, downlinkEvents)
+	defer func() { stopDownlink() }()
+	apiConfig := c.ApiConfig
+	setStreaming := func(enabled bool) {
+		xraycore.SetServerConfigPolling(!enabled)
+		nodes.SetDownlinkStreaming(enabled)
+		if !enabled {
+			latestDownlinkSnapshot = nil
+		}
+	}
 
 	for {
 		select {
@@ -202,19 +221,61 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			pendingUpdate = pending
 			restartRequested = true
 			return
+		case delivery := <-downlinkEvents:
+			event := delivery.event
+			var applyErr error
+			switch event.Type {
+			case "stream.disconnected":
+				setStreaming(false)
+			case "server.snapshot":
+				// Drain any in-flight HTTP polls before touching the same controllers.
+				setStreaming(true)
+				next := &panel.ServerConfigResponse{Code: 200, Data: event.Snapshot.Config, UseProtobuf: serverconfig.UseProtobuf}
+				logHandle, applyErr = reload(config, &nodes, &xraycore, logHandle, downlinkReload{config: next, snapshot: event.Snapshot})
+				if applyErr == nil && xraycore.Config.ApiConfig == apiConfig {
+					serverconfig = next
+					latestDownlinkSnapshot = event.Snapshot
+				}
+				setStreaming(applyErr == nil && xraycore.Config.ApiConfig == apiConfig)
+			case "server.alive":
+				if latestDownlinkSnapshot != nil {
+					key := panel.ProtocolSelector(event.Protocol, event.ProtocolID)
+					if _, ok := latestDownlinkSnapshot.Alive[key]; ok {
+						latestDownlinkSnapshot.Alive[key] = event.Alive
+						nodes.ApplyAliveSnapshot(event.Protocol, event.ProtocolID, event.Alive)
+					}
+				}
+			}
+			delivery.done <- applyErr
 		case <-reloadCh:
+			logx.Component("server").Info("收到重载信号，正在重新加载配置")
+			if latestDownlinkSnapshot != nil {
+				logHandle, err = reload(config, &nodes, &xraycore, logHandle, downlinkReload{config: serverconfig, snapshot: latestDownlinkSnapshot})
+			} else {
+				logHandle, err = reload(config, &nodes, &xraycore, logHandle)
+			}
+			if err != nil {
+				logx.Component("server").WithError(err).Error("重载失败")
+			}
+			setStreaming(latestDownlinkSnapshot != nil)
 		}
-		logx.Component("server").Info("收到重载信号，正在重新加载配置")
-		newLogHandle, err := reload(config, &nodes, &xraycore, logHandle)
-		if err != nil {
-			logx.Component("server").WithError(err).Error("重载失败")
-			continue
+		if xraycore.Config.ApiConfig != apiConfig {
+			stopDownlink()
+			apiConfig = xraycore.Config.ApiConfig
+			updateClient = xraycore.Client
+			serverconfig.UseProtobuf = updateClient.UseProtobuf
+			setStreaming(false)
+			stopDownlink = startDownlink(updateClient, nil, updateReady, downlinkEvents)
 		}
-		logHandle = newLogHandle
 	}
 }
 
-func reload(config string, nodes **node.Node, xcore **core.XrayCore, logHandle *logx.Handle) (*logx.Handle, error) {
+type downlinkReload struct {
+	config   *panel.ServerConfigResponse
+	snapshot *panel.ServerDownlinkSnapshot
+}
+
+func reload(config string, nodes **node.Node, xcore **core.XrayCore, logHandle *logx.Handle, downlinks ...downlinkReload) (*logx.Handle, error) {
 	// Preserve old reload channel so new core continues to receive signals
 	var oldReloadCh chan struct{}
 	if xcore != nil && *xcore != nil {
@@ -225,25 +286,43 @@ func reload(config string, nodes **node.Node, xcore **core.XrayCore, logHandle *
 	if err := newConf.LoadFromPath(config); err != nil {
 		return logHandle, err
 	}
-	logx.Component("server").Info("新配置加载成功")
+	logx.Component("server").Debug("新配置加载成功")
 	p := panel.NewServerClient(&newConf.ApiConfig)
-	serverconfig, err := panel.GetServerConfig(context.Background(), p)
-	if err != nil {
-		logx.Component("server").WithError(err).Error("获取服务端配置失败")
-		return logHandle, err
+	var serverconfig *panel.ServerConfigResponse
+	var downlinkSnapshot *panel.ServerDownlinkSnapshot
+	var err error
+	if len(downlinks) > 0 && (*xcore).Config != nil && (*xcore).Config.ApiConfig == newConf.ApiConfig {
+		serverconfig = downlinks[0].config
+		downlinkSnapshot = downlinks[0].snapshot
+	}
+	if serverconfig == nil {
+		serverconfig, err = panel.GetServerConfig(context.Background(), p)
+		if err != nil {
+			logx.Component("server").WithError(err).Error("获取服务端配置失败")
+			return logHandle, err
+		}
 	}
 	if err := core.ValidateServerConfig(serverconfig); err != nil {
 		return logHandle, err
 	}
 
 	if (*xcore).CanReuse(newConf, serverconfig) {
-		next, err := node.New(*xcore, newConf, serverconfig)
+		next, err := node.NewWithVersion(*xcore, newConf, serverconfig, version)
 		if err != nil {
 			return logHandle, err
+		}
+		if downlinkSnapshot != nil {
+			next.SeedDownlinkSnapshot(downlinkSnapshot)
 		}
 		changed, err := (*nodes).Reload(next)
 		if err != nil {
 			return logHandle, err
+		}
+		if downlinkSnapshot != nil {
+			(*nodes).SetDownlinkStreaming(true)
+			if err := (*nodes).ApplyDownlinkSnapshot(downlinkSnapshot); err != nil {
+				return logHandle, err
+			}
 		}
 		if changed {
 			logx.Component("server").Info("协议配置热重载成功")
@@ -258,10 +337,13 @@ func reload(config string, nodes **node.Node, xcore **core.XrayCore, logHandle *
 		return logHandle, err
 	}
 	logx.Component("server").Info("新Xray核心启动成功")
-	newNodes, err := node.New(newCore, newConf, serverconfig)
+	newNodes, err := node.NewWithVersion(newCore, newConf, serverconfig, version)
 	if err != nil {
 		_ = newCore.Close()
 		return logHandle, err
+	}
+	if downlinkSnapshot != nil {
+		newNodes.SeedDownlinkSnapshot(downlinkSnapshot)
 	}
 
 	if err := newNodes.Prepare(); err != nil {

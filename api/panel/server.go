@@ -145,7 +145,7 @@ func GetServerConfig(ctx context.Context, c *ServerClient) (*ServerConfigRespons
 
 	// 优先检查错误,避免处理无效响应
 	if err != nil {
-		return nil, fmt.Errorf("访问 %s 失败: %v", client.BaseURL+path, err.Error())
+		return nil, fmt.Errorf("访问 %s 失败: %w", path, requestError(err))
 	}
 
 	if err := checkHTTPResponse(r, client.BaseURL+path); err != nil {
