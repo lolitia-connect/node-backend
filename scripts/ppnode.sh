@@ -5,7 +5,7 @@ green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
-cur_dir=$(pwd)
+scripts_url=https://raw.githubusercontent.com/lolitia-connect/node-backend/master/scripts
 
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
@@ -119,32 +119,40 @@ before_show_menu() {
     show_menu
 }
 
-install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/lolitia-connect/node-backend/master/scripts/install.sh)
-    if [[ $? == 0 ]]; then
-        if [[ $# == 0 ]]; then
-            start
-        else
-            start 0
-        fi
+download_script() {
+    curl -fsSL --proto '=https' --connect-timeout 15 --max-time 60 -o "$2" "$scripts_url/$1" &&
+        grep -q '^#!/bin/bash' "$2" && bash -n "$2"
+}
+
+run_installer() (
+    local installer
+    installer=$(mktemp) || exit 1
+    trap 'rm -f -- "$installer"' EXIT
+    if ! download_script install.sh "$installer"; then
+        echo -e "${red}下载安装脚本或检查脚本语法失败${plain}" >&2
+        exit 1
     fi
+    bash "$installer" "$@"
+)
+
+install() {
+    run_installer || return 1
+    start "$@"
 }
 
 update() {
+    local version=${2:-}
     if [[ $# == 0 ]]; then
-        echo && echo -n -e "输入指定版本(默认最新版): " && read version
-    else
-        version=$2
+        read -rp "输入指定版本(默认最新版): " version || return 1
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/lolitia-connect/node-backend/master/scripts/install.sh) $version
-    if [[ $? == 0 ]]; then
-        echo -e "${green}更新完成，已自动重启 PPanel-node，请使用 ppnode log 查看运行日志${plain}"
-        exit
+    if [[ $version != -* ]] && run_installer "$version"; then
+        return 0
     fi
-
+    echo -e "${red}PPanel-node 更新失败，请检查上方错误信息${plain}" >&2
     if [[ $# == 0 ]]; then
         before_show_menu
     fi
+    return 1
 }
 
 config() {
@@ -320,37 +328,26 @@ show_log() {
 }
 
 
-update_shell() {
-    wget -O /usr/bin/ppnode -N --no-check-certificate https://raw.githubusercontent.com/lolitia-connect/node-backend/master/scripts/ppnode.sh
-    if [[ $? != 0 ]]; then
-        echo ""
-        echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
-        before_show_menu
-    else
-        chmod +x /usr/bin/ppnode
-        echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
+update_shell() (
+    local staged
+    staged=$(mktemp /usr/bin/.ppnode.XXXXXX) || exit 1
+    trap 'rm -f -- "$staged"' EXIT
+    if ! download_script ppnode.sh "$staged" || ! chmod 755 "$staged" || ! mv -f "$staged" /usr/bin/ppnode; then
+        echo -e "${red}升级管理脚本失败，已保留原脚本${plain}" >&2
+        exit 1
     fi
-}
+    echo -e "${green}升级脚本成功，请重新运行脚本${plain}"
+)
 
 # 0: running, 1: not running, 2: not installed
 check_status() {
     if [[ ! -f /usr/local/PPanel-node/ppnode ]]; then
         return 2
     fi
-    if [[ x"${release}" == x"alpine" ]]; then
-        temp=$(service PPanel-node status | awk '{print $3}')
-        if [[ x"${temp}" == x"started" ]]; then
-            return 0
-        else
-            return 1
-        fi
+    if [[ $release == alpine ]]; then
+        service PPanel-node status >/dev/null 2>&1 || return 1
     else
-        temp=$(systemctl status PPanel-node | grep Active | awk '{print $3}' | cut -d "(" -f2 | cut -d ")" -f1)
-        if [[ x"${temp}" == x"running" ]]; then
-            return 0
-        else
-            return 1
-        fi
+        systemctl is-active --quiet PPanel-node || return 1
     fi
 }
 
@@ -520,7 +517,8 @@ show_usage() {
     echo "ppnode log          - 查看 PPanel-node 日志"
     echo "ppnode generate     - 生成 PPanel-node 配置文件"
     echo "ppnode update       - 更新 PPanel-node"
-    echo "ppnode update x.x.x - 安装 PPanel-node 指定版本"
+    echo "ppnode update <tag> - 安装 PPanel-node 指定版本"
+    echo "ppnode update_shell - 更新管理脚本"
     echo "ppnode install      - 安装 PPanel-node"
     echo "ppnode uninstall    - 卸载 PPanel-node"
     echo "ppnode version      - 查看 PPanel-node 版本"
@@ -587,7 +585,7 @@ if [[ $# > 0 ]]; then
         "enable") check_install 0 && enable 0 ;;
         "disable") check_install 0 && disable 0 ;;
         "log") check_install 0 && show_log 0 ;;
-        "update") check_install 0 && update 0 $2 ;;
+        "update") check_install 0 && update 0 "${2:-}" ;;
         "config") config $* ;;
         "generate") generate_config_file ;;
         "install") check_uninstall 0 && install 0 ;;

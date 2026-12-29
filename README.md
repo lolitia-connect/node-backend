@@ -70,6 +70,12 @@ sudo bash install.sh --api-host https://panel.example.com --server-id 1 --secret
 
 `--server-id` 与 `--secret-key` 来自管理端「服务器管理」中创建的记录。安装完成后配置文件位于 `/etc/PPanel-node/config.yml`。
 
+## 服务端下发更新
+
+管理后台「服务器」列表的「更新服务器」操作会向对应服务器下发最新版本更新指令。节点每 30 秒通过 HTTP API 拉取指令，并从 GitHub Release 下载 Linux `amd64` 或 `arm64` 包；无需 gRPC 或节点入站连接。此功能需要节点已安装包含自更新逻辑的版本，较旧版本需先手动更新一次。
+
+节点先在当前程序目录暂存并验证新二进制，再原子替换运行文件，同时保留 `.previous` 备份。新进程完成启动后才向服务端确认并清理备份；下载、校验、替换或启动失败时会恢复旧二进制，并上报失败结果。
+
 ## 常用命令
 
 | 命令 | 说明 |
@@ -79,8 +85,13 @@ sudo bash install.sh --api-host https://panel.example.com --server-id 1 --secret
 | `ppnode start` / `ppnode stop` / `ppnode restart` | 启动、停止、重启 |
 | `ppnode log` | 查看日志 |
 | `ppnode generate` | 重新生成配置文件 |
-| `ppnode update` | 更新到最新版本；`ppnode update x.x.x` 安装指定版本 |
+| `ppnode update` | 更新到最新版本；`ppnode update <tag>` 安装指定的 Release 标签 |
+| `ppnode update_shell` | 单独更新管理脚本 |
 | `ppnode uninstall` | 卸载 |
+
+手动更新时，旧服务继续运行，直到发布包通过 SHA-256 校验、解压和版本检查，且管理脚本通过语法检查。随后原子替换各文件，保留现有配置、证书、服务定义和自启设置。原先停止的服务不会被启动。
+
+运行中的服务只在切换时重启。新版会在监听启动后通知脚本，旧版则通过 systemd/OpenRC 确认运行状态。文件替换或启动检查失败时，脚本恢复原文件，必要时重启旧版本，并返回非零退出码。手动更新和管理后台下发的更新不会同时替换程序。
 
 从源码构建并运行：
 

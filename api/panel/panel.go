@@ -106,6 +106,7 @@ func NewServerClient(c *conf.ServerApiConfig) *ServerClient {
 	client.SetBaseURL(c.ApiHost)
 	client.SetQueryParams(map[string]string{
 		"secret_key": c.SecretKey,
+		"server_id":  strconv.Itoa(c.ServerId),
 	})
 	return &ServerClient{
 		Client:    client,

@@ -2,11 +2,13 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
@@ -43,6 +45,52 @@ func init() {
 }
 
 func serverHandle(_ *cobra.Command, _ []string) {
+	executable, executableErr := os.Executable()
+	var pendingUpdate *pendingNodeUpdate
+	if executableErr == nil {
+		if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+			executable = resolved
+			pendingUpdate, executableErr = readPendingNodeUpdate(executable)
+		}
+	}
+	if executableErr != nil {
+		logx.Component("update").WithError(executableErr).Error("读取待确认更新失败")
+	}
+	installDir := executable + ".installing"
+	starting := filepath.Join(installDir, "starting")
+	scriptUpdate := executableErr == nil && os.Rename(filepath.Join(installDir, "probe"), starting) == nil
+	startupComplete := false
+	restartRequested := false
+	var updateClient *panel.ServerClient
+	defer func() {
+		if pendingUpdate == nil {
+			return
+		}
+		if restartRequested {
+			if err := execNodeBinary(executable); err == nil {
+				return
+			} else {
+				logx.Component("update").WithError(err).Error("切换到新节点版本失败")
+			}
+		} else if startupComplete {
+			return
+		}
+		if updateClient != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := updateClient.ReportNodeUpdate(ctx, panel.NodeUpdateReport{
+				Nonce: pendingUpdate.Nonce, Status: "FAILED", Version: version,
+				Error: "updated node failed during startup",
+			})
+			cancel()
+			if err != nil && !errors.Is(err, panel.ErrNodeUpdateCommandChanged) {
+				logx.Component("update").WithError(err).Error("上报启动失败的更新结果失败")
+			}
+		}
+		if err := rollbackPendingNodeUpdate(pendingUpdate); err != nil {
+			logx.Component("update").WithError(err).Error("恢复旧节点版本失败")
+		}
+	}()
+
 	common.ConfigureRuntimeMemory()
 	showVersion()
 	c := conf.New()
@@ -71,6 +119,14 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		}()
 	}
 	p := panel.NewServerClient(&c.ApiConfig)
+	updateClient = p
+	if pendingUpdate != nil && pendingUpdate.Version != version {
+		logx.Component("update").WithFields(map[string]interface{}{
+			"expected_version": pendingUpdate.Version,
+			"running_version":  version,
+		}).Error("更新后的节点版本校验失败")
+		return
+	}
 	serverconfig, err := panel.GetServerConfig(context.Background(), p)
 	if err != nil {
 		logx.Component("server").WithError(err).Error("获取服务端配置失败")
@@ -127,9 +183,24 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
 
+	startupComplete = true
+	if scriptUpdate {
+		if err := os.Rename(starting, filepath.Join(installDir, "ready")); err != nil {
+			logx.Component("update").WithError(err).Error("通知管理脚本启动完成失败")
+		}
+	}
+	updateCtx, cancelUpdates := context.WithCancel(context.Background())
+	defer cancelUpdates()
+	updateReady := make(chan *pendingNodeUpdate, 1)
+	go runNodeUpdateLoop(updateCtx, p, updateReady)
+
 	for {
 		select {
 		case <-osSignals:
+			return
+		case pending := <-updateReady:
+			pendingUpdate = pending
+			restartRequested = true
 			return
 		case <-reloadCh:
 		}

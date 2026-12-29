@@ -1,0 +1,457 @@
+package cmd
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/common/logx"
+)
+
+const (
+	nodeUpdateCheckInterval = 30 * time.Second
+	maxNodeUpdateArchive    = 256 << 20
+	maxNodeUpdateBinary     = 128 << 20
+)
+
+var errInstallInProgress = errors.New("ppnode installation in progress")
+
+type pendingNodeUpdate struct {
+	Nonce      string `json:"nonce"`
+	Version    string `json:"version"`
+	BackupPath string `json:"backup_path"`
+}
+
+func runNodeUpdateLoop(ctx context.Context, client *panel.ServerClient, restartReady chan<- *pendingNodeUpdate) {
+	ticker := time.NewTicker(nodeUpdateCheckInterval)
+	defer ticker.Stop()
+	var report *panel.NodeUpdateReport
+	var marker *pendingNodeUpdate
+	for {
+		if report != nil {
+			err := client.ReportNodeUpdate(ctx, *report)
+			if err == nil || errors.Is(err, panel.ErrNodeUpdateCommandChanged) {
+				if marker != nil {
+					if cleanupErr := finishPendingNodeUpdate(marker); cleanupErr != nil {
+						logx.Component("update").WithError(cleanupErr).Error("清理节点更新备份失败")
+					} else {
+						logx.Component("update").WithField("version", marker.Version).Info("节点更新已确认")
+					}
+				}
+				report, marker = nil, nil
+			} else {
+				logx.Component("update").WithError(err).Warn("上报节点更新结果失败，将重试")
+			}
+		} else {
+			var restart bool
+			report, marker, restart = checkNodeUpdate(ctx, client)
+			if restart {
+				select {
+				case restartReady <- marker:
+					return
+				case <-ctx.Done():
+					if err := rollbackPendingNodeUpdate(marker); err != nil {
+						logx.Component("update").WithError(err).Error("恢复被取消的节点更新失败")
+					}
+					return
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func checkNodeUpdate(ctx context.Context, client *panel.ServerClient) (*panel.NodeUpdateReport, *pendingNodeUpdate, bool) {
+	executable, err := os.Executable()
+	if err != nil {
+		logx.Component("update").WithError(err).Error("获取节点程序路径失败")
+		return nil, nil, false
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		logx.Component("update").WithError(err).Error("解析节点程序路径失败")
+		return nil, nil, false
+	}
+	pending, err := readPendingNodeUpdate(executable)
+	if err != nil {
+		logx.Component("update").WithError(err).Error("读取节点更新状态失败")
+		return nil, nil, false
+	}
+	if pending != nil {
+		if pending.Version != version {
+			if err := rollbackPendingNodeUpdate(pending); err != nil {
+				logx.Component("update").WithError(err).Error("恢复版本不匹配的节点更新失败")
+				return nil, nil, false
+			}
+			return failedNodeUpdateReport(pending.Nonce, fmt.Errorf("installed version does not match staged version")), nil, false
+		}
+		return &panel.NodeUpdateReport{Nonce: pending.Nonce, Status: "SUCCESS", Version: version}, pending, false
+	}
+
+	if _, err := os.Stat(executable + ".installing"); err == nil {
+		return nil, nil, false
+	}
+	command, err := client.GetNodeUpdateCommand(ctx)
+	if err != nil {
+		logx.Component("update").WithError(err).Warn("获取节点更新指令失败")
+		return nil, nil, false
+	}
+	if command == nil {
+		return nil, nil, false
+	}
+	if command.Nonce == "" {
+		logx.Component("update").Error("收到缺少 nonce 的节点更新指令")
+		return nil, nil, false
+	}
+	if command.Version != "latest" {
+		return failedNodeUpdateReport(command.Nonce, fmt.Errorf("unsupported update command")), nil, false
+	}
+	archive, err := downloadLatestNodeArchive(ctx)
+	if err != nil {
+		return failedNodeUpdateReport(command.Nonce, err), nil, false
+	}
+	pending, status, err := stageNodeUpdate(archive, executable, command.Nonce, version)
+	if errors.Is(err, errInstallInProgress) {
+		return nil, nil, false
+	}
+	if err != nil {
+		return failedNodeUpdateReport(command.Nonce, err), nil, false
+	}
+	if status == "NOOP" {
+		return &panel.NodeUpdateReport{Nonce: command.Nonce, Status: status, Version: version}, nil, false
+	}
+	return nil, pending, true
+}
+
+func failedNodeUpdateReport(nonce string, err error) *panel.NodeUpdateReport {
+	if len(nonce) > 128 {
+		nonce = nonce[:128]
+	}
+	return &panel.NodeUpdateReport{Nonce: nonce, Status: "FAILED", Version: version, Error: truncateNodeUpdateError(err.Error(), 2048)}
+}
+
+func nodeReleaseAssetURL(goos, goarch string) (string, error) {
+	if goos != "linux" {
+		return "", fmt.Errorf("node self-update is only supported on Linux")
+	}
+	assetArch := map[string]string{"amd64": "64", "arm64": "arm64-v8a"}[goarch]
+	if assetArch == "" {
+		return "", fmt.Errorf("unsupported node architecture: %s", goarch)
+	}
+	return "https://github.com/lolitia-connect/node-backend/releases/latest/download/ppanel-node-linux-" + assetArch + ".zip", nil
+}
+
+func downloadLatestNodeArchive(ctx context.Context) ([]byte, error) {
+	url, err := nodeReleaseAssetURL(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("User-Agent", "PPanel-node-updater")
+	client := &http.Client{
+		Timeout: 5 * time.Minute,
+		CheckRedirect: func(request *http.Request, _ []*http.Request) error {
+			host := strings.ToLower(request.URL.Hostname())
+			if request.URL.Scheme != "https" || (host != "github.com" && !strings.HasSuffix(host, ".githubusercontent.com")) {
+				return fmt.Errorf("untrusted update redirect: %s", request.URL.Host)
+			}
+			return nil
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("download update archive: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download update archive: HTTP %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxNodeUpdateArchive+1))
+	if err != nil {
+		return nil, fmt.Errorf("read update archive: %w", err)
+	}
+	if len(data) > maxNodeUpdateArchive {
+		return nil, fmt.Errorf("update archive exceeds %d bytes", maxNodeUpdateArchive)
+	}
+	return data, nil
+}
+
+func stageNodeUpdate(archive []byte, executable, nonce, currentVersion string) (*pendingNodeUpdate, string, error) {
+	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		return nil, "", fmt.Errorf("open update archive: %w", err)
+	}
+	var binaryFile *zip.File
+	for _, file := range reader.File {
+		if filepath.Base(file.Name) != "ppnode" {
+			continue
+		}
+		if binaryFile != nil || !file.Mode().IsRegular() || file.Mode()&os.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("update archive contains an invalid ppnode entry")
+		}
+		if file.UncompressedSize64 > maxNodeUpdateBinary {
+			return nil, "", fmt.Errorf("node binary exceeds %d bytes", maxNodeUpdateBinary)
+		}
+		binaryFile = file
+	}
+	if binaryFile == nil {
+		return nil, "", fmt.Errorf("update archive does not contain ppnode")
+	}
+
+	directory := filepath.Dir(executable)
+	staged, err := os.CreateTemp(directory, ".ppnode-update-*")
+	if err != nil {
+		return nil, "", err
+	}
+	stagedPath := staged.Name()
+	defer os.Remove(stagedPath)
+	archiveFile, err := binaryFile.Open()
+	if err != nil {
+		_ = staged.Close()
+		return nil, "", err
+	}
+	written, copyErr := io.Copy(staged, io.LimitReader(archiveFile, maxNodeUpdateBinary+1))
+	closeArchiveErr := archiveFile.Close()
+	if copyErr != nil {
+		_ = staged.Close()
+		return nil, "", copyErr
+	}
+	if closeArchiveErr != nil {
+		_ = staged.Close()
+		return nil, "", closeArchiveErr
+	}
+	if written > maxNodeUpdateBinary {
+		_ = staged.Close()
+		return nil, "", fmt.Errorf("node binary exceeds %d bytes", maxNodeUpdateBinary)
+	}
+	if err := staged.Chmod(0755); err != nil {
+		_ = staged.Close()
+		return nil, "", err
+	}
+	if err := staged.Sync(); err != nil {
+		_ = staged.Close()
+		return nil, "", err
+	}
+	if err := staged.Close(); err != nil {
+		return nil, "", err
+	}
+	candidateVersion, err := readNodeBinaryVersion(stagedPath)
+	if err != nil {
+		return nil, "", err
+	}
+	if candidateVersion == currentVersion {
+		return nil, "NOOP", nil
+	}
+	if nonce == "" || strings.ContainsAny(nonce, "/\\\x00\r\n") {
+		return nil, "", fmt.Errorf("invalid update nonce")
+	}
+	// Share the installer's exclusive directory across the swap, including downloads already in flight.
+	lock := executable + ".installing"
+	if err := os.Mkdir(lock, 0700); err != nil {
+		if os.IsExist(err) {
+			return nil, "", errInstallInProgress
+		}
+		return nil, "", err
+	}
+	defer os.Remove(lock)
+	marker := &pendingNodeUpdate{
+		Nonce: nonce, Version: candidateVersion, BackupPath: executable + ".previous",
+	}
+	markerPath := nodeUpdateMarkerPath(executable)
+	if _, err := os.Stat(markerPath); err == nil {
+		return nil, "", fmt.Errorf("another node update is already being finalized")
+	} else if !os.IsNotExist(err) {
+		return nil, "", err
+	}
+	if _, err := os.Stat(marker.BackupPath); err == nil {
+		return nil, "", fmt.Errorf("previous node update backup already exists")
+	} else if !os.IsNotExist(err) {
+		return nil, "", err
+	}
+	if err := writePendingNodeUpdate(executable, marker); err != nil {
+		return nil, "", err
+	}
+	if err := copyNodeExecutable(executable, marker.BackupPath); err != nil {
+		_ = os.Remove(markerPath)
+		return nil, "", err
+	}
+	if err := os.Rename(stagedPath, executable); err != nil {
+		_ = rollbackPendingNodeUpdate(marker)
+		return nil, "", fmt.Errorf("replace node binary: %w", err)
+	}
+	if err := syncNodeDirectory(directory); err != nil {
+		_ = rollbackPendingNodeUpdate(marker)
+		return nil, "", err
+	}
+	return marker, "SUCCESS", nil
+}
+
+func readNodeBinaryVersion(binaryPath string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, binaryPath, "version").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("validate staged node binary: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	fields := strings.Fields(string(output))
+	for index, field := range fields {
+		if field == "PPanel-node" && index+1 < len(fields) {
+			return strings.Trim(fields[index+1], "(),"), nil
+		}
+	}
+	return "", fmt.Errorf("could not read staged node version")
+}
+
+func nodeUpdateMarkerPath(executable string) string {
+	return executable + ".update.json"
+}
+
+func readPendingNodeUpdate(executable string) (*pendingNodeUpdate, error) {
+	data, err := os.ReadFile(nodeUpdateMarkerPath(executable))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var marker pendingNodeUpdate
+	if err := json.Unmarshal(data, &marker); err != nil {
+		return nil, err
+	}
+	if marker.Nonce == "" || marker.Version == "" || marker.BackupPath != executable+".previous" {
+		return nil, fmt.Errorf("invalid node update marker")
+	}
+	return &marker, nil
+}
+
+func writePendingNodeUpdate(executable string, marker *pendingNodeUpdate) error {
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(executable), ".ppnode-update-marker-*")
+	if err != nil {
+		return err
+	}
+	path := file.Name()
+	defer os.Remove(path)
+	if err := file.Chmod(0600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(path, nodeUpdateMarkerPath(executable)); err != nil {
+		return err
+	}
+	return syncNodeDirectory(filepath.Dir(executable))
+}
+
+func copyNodeExecutable(source, destination string) error {
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	info, err := input.Stat()
+	if err != nil {
+		return err
+	}
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(output, input)
+	if copyErr == nil {
+		copyErr = output.Sync()
+	}
+	closeErr := output.Close()
+	if copyErr != nil {
+		_ = os.Remove(destination)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(destination)
+		return closeErr
+	}
+	return nil
+}
+
+func rollbackPendingNodeUpdate(marker *pendingNodeUpdate) error {
+	if marker == nil {
+		return nil
+	}
+	executable := strings.TrimSuffix(marker.BackupPath, ".previous")
+	if executable == marker.BackupPath {
+		return fmt.Errorf("invalid node update backup path")
+	}
+	if _, err := os.Stat(marker.BackupPath); err == nil {
+		if err := os.Rename(marker.BackupPath, executable); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(nodeUpdateMarkerPath(executable)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return syncNodeDirectory(filepath.Dir(executable))
+}
+
+func finishPendingNodeUpdate(marker *pendingNodeUpdate) error {
+	if marker == nil {
+		return nil
+	}
+	if err := os.Remove(marker.BackupPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(nodeUpdateMarkerPath(strings.TrimSuffix(marker.BackupPath, ".previous"))); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return syncNodeDirectory(filepath.Dir(marker.BackupPath))
+}
+
+func syncNodeDirectory(directory string) error {
+	file, err := os.Open(directory)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return file.Sync()
+}
+
+func truncateNodeUpdateError(message string, max int) string {
+	runes := []rune(strings.TrimSpace(message))
+	if len(runes) > max {
+		return string(runes[:max])
+	}
+	return string(runes)
+}

@@ -5,7 +5,9 @@ green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
-cur_dir=$(pwd)
+node_dir=/usr/local/PPanel-node
+config_dir=/etc/PPanel-node
+manager=/usr/bin/ppnode
 
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
@@ -207,49 +209,59 @@ install_base() {
             echo "安装 EPEL 源..."
             yum install -y epel-release >/dev/null 2>&1
         fi
-        need_install_yum wget curl unzip tar cronie socat ca-certificates pv
+        need_install_yum wget curl unzip tar cronie socat ca-certificates
         update-ca-trust force-enable >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"suse" ]]; then
-        need_install_zypper wget curl unzip tar cronie socat ca-certificates pv
+        need_install_zypper wget curl unzip tar cronie socat ca-certificates
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"alpine" ]]; then
-        need_install_apk wget curl unzip tar socat ca-certificates pv
+        need_install_apk wget curl unzip tar socat ca-certificates
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"debian" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates pv
+        need_install_apt wget curl unzip tar cron socat ca-certificates
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"ubuntu" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates pv
+        need_install_apt wget curl unzip tar cron socat ca-certificates
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"arch" ]]; then
         echo "更新包数据库..."
         pacman -Sy --noconfirm >/dev/null 2>&1
         # --needed 会跳过已安装的包，非常高效
         echo "安装必需的包..."
-        pacman -S --noconfirm --needed wget curl unzip tar cronie socat ca-certificates pv >/dev/null 2>&1
+        pacman -S --noconfirm --needed wget curl unzip tar cronie socat ca-certificates >/dev/null 2>&1
     fi
 }
 
-# 0: running, 1: not running, 2: not installed
 check_status() {
-    if [[ ! -f /usr/local/PPanel-node/ppnode ]]; then
-        return 2
-    fi
-    if [[ x"${release}" == x"alpine" ]]; then
-        temp=$(service PPanel-node status | awk '{print $3}')
-        if [[ x"${temp}" == x"started" ]]; then
-            return 0
-        else
-            return 1
-        fi
+    if [[ $release == alpine ]]; then
+        service PPanel-node status >/dev/null 2>&1
     else
-        temp=$(systemctl status PPanel-node | grep Active | awk '{print $3}' | cut -d "(" -f2 | cut -d ")" -f1)
-        if [[ x"${temp}" == x"running" ]]; then
-            return 0
-        else
-            return 1
-        fi
+        systemctl is-active --quiet PPanel-node
     fi
+}
+
+restart_ppnode() {
+    if [[ $release == alpine ]]; then
+        service PPanel-node restart || return 1
+    else
+        systemctl restart PPanel-node || return 1
+    fi
+    sleep 2
+    check_status
+}
+
+start_update() {
+    local remaining=120
+    : > "$stage/probe" || return 1
+    restart_attempted=true
+    restart_ppnode || return 1
+    # 旧版本只支持服务状态检查。新版本启动时接收探针，所有监听启动后才确认就绪。
+    [[ -f $stage/probe ]] && return 0
+    while [[ ! -f $stage/ready ]]; do
+        (( remaining-- > 0 )) || return 1
+        sleep 1
+        check_status || return 1
+    done
 }
 
 generate_ppnode_config() {
@@ -257,8 +269,7 @@ generate_ppnode_config() {
         local server_id="$2"
         local secret_key="$3"
 
-        mkdir -p /etc/PPanel-node >/dev/null 2>&1
-        cat > /etc/PPanel-node/config.yml <<EOF
+        cat > "$config_dir/config.yml" <<EOF || return 1
 Log:
   # 日志等级，可选: debug, info, warn(warning), error
   Level: warn
@@ -282,62 +293,140 @@ Api:
   ACMECADirURL:
 EOF
         echo -e "${green}PPanel-node 配置文件生成完成,正在重新启动服务${plain}"
-        if [[ x"${release}" == x"alpine" ]]; then
-            service PPanel-node restart
-        else
-            systemctl restart PPanel-node
-        fi
-        sleep 2
-        check_status
-        echo -e ""
-        if [[ $? == 0 ]]; then
-            echo -e "${green}PPanel-node 重启成功${plain}"
-        else
-            echo -e "${red}PPanel-node 可能启动失败，请使用 ppnode log 查看日志信息${plain}"
-        fi
+        restart_ppnode || return 1
+        echo -e "${green}PPanel-node 重启成功${plain}"
 }
 
-install_ppnode() {
-    local version_param="$1"
-    if [[ -e /usr/local/PPanel-node/ ]]; then
-        rm -rf /usr/local/PPanel-node/
+download() {
+    curl -fsSL --proto '=https' --connect-timeout 15 --max-time 300 -o "$2" "$1"
+}
+
+prepare_release() {
+    local tag=$1 path=latest/download url expected actual output file
+    if [[ -n $tag ]]; then
+        [[ $tag =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || return 1
+        path="download/$tag"
+    fi
+    url="https://github.com/lolitia-connect/node-backend/releases/$path/ppanel-node-linux-$arch.zip"
+    echo "正在下载并校验 PPanel-node ${tag:-最新版本} ..."
+    download "$url" "$stage/release.zip" || return 1
+    download "$url.dgst" "$stage/release.dgst" || return 1
+    expected=$(awk '/^SHA(2-)?256=/ {print $2}' "$stage/release.dgst") || return 1
+    actual=$(sha256sum < "$stage/release.zip") || return 1
+    if [[ -z $expected || $expected != "${actual%% *}" ]]; then
+        echo '发布包 SHA-256 校验失败' >&2
+        return 1
+    fi
+    for file in ppnode geoip.dat geosite.dat; do
+        unzip -p "$stage/release.zip" "$file" > "$stage/$file" || return 1
+        [[ -s $stage/$file ]] || return 1
+    done
+    for file in LICENSE README.md config.yml; do
+        if unzip -Z1 "$stage/release.zip" "$file" >/dev/null 2>&1; then
+            unzip -p "$stage/release.zip" "$file" > "$stage/$file" || return 1
+        fi
+    done
+    chmod 755 "$stage/ppnode" || return 1
+    output=$(timeout 15 "$stage/ppnode" version) || return 1
+    last_version=$(awk '$1 == "PPanel-node" {print $2; exit}' <<< "$output")
+    [[ -n $last_version && ( -z $tag || $last_version == "$tag" ) ]] || return 1
+
+    cp "$stage/geoip.dat" "$stage/geosite.dat" "$data_stage/" || return 1
+    download https://raw.githubusercontent.com/lolitia-connect/node-backend/master/scripts/ppnode.sh "$manager_stage/ppnode" || return 1
+    grep -q '^#!/bin/bash' "$manager_stage/ppnode" && bash -n "$manager_stage/ppnode" && chmod 755 "$manager_stage/ppnode"
+}
+
+# 暂存文件和备份都在目标文件所在的文件系统，切换时不会出现路径缺失的窗口。
+publish_file() {
+    local src=$1 dst=$2
+    if [[ -e $dst || -L $dst ]]; then
+        [[ -f $dst ]] && ln "$dst" "$src.previous" || return 1
+    fi
+    sources+=("$src")
+    targets+=("$dst")
+    mv -f "$src" "$dst"
+}
+
+finish_install() {
+    local i src dst failed=false
+    trap '' HUP INT TERM
+    if ! $committed && (( ${#sources[@]} )); then
+        for ((i=${#sources[@]}-1; i>=0; i--)); do
+            src=${sources[i]}
+            dst=${targets[i]}
+            [[ -e $src ]] && continue
+            if [[ -e $src.previous || -L $src.previous ]]; then
+                mv -f "$src.previous" "$dst" || failed=true
+            else
+                rm -f -- "$dst" || failed=true
+            fi
+        done
+        if $failed; then
+            echo "回滚未完成，备份已保留：$stage $data_stage $manager_stage" >&2
+            return 1
+        fi
+        if $restart_attempted; then
+            echo '已恢复原文件，正在重启旧版本' >&2
+            restart_ppnode || echo '旧版本重启失败，请检查 ppnode log' >&2
+        fi
+    fi
+    rm -rf -- "$stage" "$data_stage" "$manager_stage"
+}
+
+install_ppnode() (
+    local stage="$node_dir/ppnode.installing" data_stage='' manager_stage='' last_version file
+    local upgrading=false running=false committed=false restart_attempted=false
+    local -a sources=() targets=()
+    mkdir -p "$node_dir" "$config_dir" || exit 1
+    if ! mkdir -m 700 "$stage"; then
+        echo "无法创建更新目录，请检查是否正在更新：$stage" >&2
+        exit 1
+    fi
+    trap finish_install EXIT
+    trap 'exit 1' HUP INT TERM
+    if [[ -e $node_dir/ppnode.update.json || -e $node_dir/ppnode.previous ]]; then
+        echo '服务端下发的更新尚未完成，请稍后再试' >&2
+        exit 1
+    fi
+    data_stage=$(mktemp -d "$config_dir/.ppnode.XXXXXX") || exit 1
+    manager_stage=$(mktemp -d "${manager%/*}/.ppnode.XXXXXX") || exit 1
+    if ! prepare_release "$1"; then
+        echo '下载或校验 PPanel-node 失败，未更改现有安装' >&2
+        exit 1
     fi
 
-    mkdir /usr/local/PPanel-node/ -p
-    cd /usr/local/PPanel-node/
-
-    if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/lolitia-connect/node-backend/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-        if [[ ! -n "$last_version" ]]; then
-            echo -e "${red}检测 PPanel-node 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 PPanel-node 版本安装${plain}"
-            exit 1
-        fi
-        echo -e "${green}检测到最新版本：${last_version}，开始安装...${plain}"
-        url="https://github.com/lolitia-connect/node-backend/releases/download/${last_version}/ppanel-node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/PPanel-node/ppanel-node-linux.zip
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 PPanel-node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
-            exit 1
-        fi
-    else
-    last_version=$version_param
-        url="https://github.com/lolitia-connect/node-backend/releases/download/${last_version}/ppanel-node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/PPanel-node/ppanel-node-linux.zip
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 PPanel-node $1 失败，请确保此版本存在${plain}"
+    if [[ -f $node_dir/ppnode ]]; then
+        upgrading=true
+        if check_status; then
+            running=true
+        elif [[ $? != 3 ]]; then
+            echo '无法确认原服务状态，已取消更新' >&2
             exit 1
         fi
     fi
+    for file in LICENSE README.md; do
+        if [[ -s $stage/$file ]]; then
+            publish_file "$stage/$file" "$node_dir/$file" || exit 1
+        fi
+    done
+    for file in geoip.dat geosite.dat; do
+        publish_file "$stage/$file" "$node_dir/$file" || exit 1
+        publish_file "$data_stage/$file" "$config_dir/$file" || exit 1
+    done
+    publish_file "$stage/ppnode" "$node_dir/ppnode" || exit 1
+    if $running && ! start_update; then
+        echo '新版本未能启动，正在回滚' >&2
+        exit 1
+    fi
+    publish_file "$manager_stage/ppnode" "$manager" || exit 1
+    if $upgrading; then
+        committed=true
+        echo -e "${green}PPanel-node ${last_version} 更新完成${plain}"
+        exit 0
+    fi
 
-    unzip ppanel-node-linux.zip
-    rm ppanel-node-linux.zip -f
-    chmod +x ppnode
-    mkdir /etc/PPanel-node/ -p
-    cp geoip.dat /etc/PPanel-node/
-    cp geosite.dat /etc/PPanel-node/
     if [[ x"${release}" == x"alpine" ]]; then
-        rm /etc/init.d/PPanel-node -f
-        cat <<EOF > /etc/init.d/PPanel-node
+        cat <<EOF > /etc/init.d/PPanel-node || exit 1
 #!/sbin/openrc-run
 
 name="PPanel-node"
@@ -354,12 +443,10 @@ depend() {
         need net
 }
 EOF
-        chmod +x /etc/init.d/PPanel-node
-        rc-update add PPanel-node default
-        echo -e "${green}PPanel-node ${last_version}${plain} 安装完成，已设置开机自启"
+        chmod +x /etc/init.d/PPanel-node || exit 1
+        rc-update add PPanel-node default || exit 1
     else
-        rm /etc/systemd/system/PPanel-node.service -f
-        cat <<EOF > /etc/systemd/system/PPanel-node.service
+        cat <<EOF > /etc/systemd/system/PPanel-node.service || exit 1
 [Unit]
 Description=PPanel-node Service
 After=network.target nss-lookup.target
@@ -381,45 +468,29 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload
-        systemctl stop PPanel-node
-        systemctl enable PPanel-node
-        echo -e "${green}PPanel-node ${last_version}${plain} 安装完成，已设置开机自启"
+        systemctl daemon-reload || exit 1
+        systemctl enable PPanel-node || exit 1
     fi
+    committed=true
+    echo -e "${green}PPanel-node ${last_version}${plain} 安装完成，已设置开机自启"
 
-    if [[ ! -f /etc/PPanel-node/config.yml ]]; then
+    if [[ ! -f $config_dir/config.yml ]]; then
         # 如果通过 CLI 传入了完整参数，则直接生成配置并跳过交互
         if [[ -n "$API_HOST_ARG" && -n "$SERVER_ID_ARG" && -n "$SECRET_KEY_ARG" ]]; then
-            generate_ppnode_config "$API_HOST_ARG" "$SERVER_ID_ARG" "$SECRET_KEY_ARG"
+            generate_ppnode_config "$API_HOST_ARG" "$SERVER_ID_ARG" "$SECRET_KEY_ARG" || exit 1
             echo -e "${green}已根据参数生成 /etc/PPanel-node/config.yml${plain}"
             first_install=false
         else
-            cp config.yml /etc/PPanel-node/
+            if [[ -s $stage/config.yml ]]; then
+                cp "$stage/config.yml" "$config_dir/" || exit 1
+            fi
             first_install=true
         fi
     else
-        if [[ x"${release}" == x"alpine" ]]; then
-            service PPanel-node start
-        else
-            systemctl start PPanel-node
-        fi
-        sleep 2
-        check_status
-        echo -e ""
-        if [[ $? == 0 ]]; then
-            echo -e "${green}PPanel-node 重启成功${plain}"
-        else
-            echo -e "${red}PPanel-node 可能启动失败，请使用 ppnode log 查看日志信息${plain}"
-        fi
+        restart_ppnode || exit 1
         first_install=false
     fi
 
-
-    curl -o /usr/bin/ppnode -Ls https://raw.githubusercontent.com/lolitia-connect/node-backend/master/scripts/ppnode.sh
-    chmod +x /usr/bin/ppnode
-
-    cd $cur_dir
-    rm -f install.sh
     echo "------------------------------------------"
     echo "PPanel-node 管理脚本使用方法: "
     echo "------------------------------------------"
@@ -433,7 +504,8 @@ EOF
     echo "ppnode log          - 查看 PPanel-node 日志"
     echo "ppnode generate     - 生成 PPanel-node 配置文件"
     echo "ppnode update       - 更新 PPanel-node"
-    echo "ppnode update x.x.x - 安装 PPanel-node 指定版本"
+    echo "ppnode update <tag> - 安装 PPanel-node 指定版本"
+    echo "ppnode update_shell - 更新管理脚本"
     echo "ppnode install      - 安装 PPanel-node"
     echo "ppnode uninstall    - 卸载 PPanel-node"
     echo "ppnode version      - 查看 PPanel-node 版本"
@@ -455,9 +527,11 @@ EOF
             echo "${green}已跳过自动生成配置。如需后续生成，可执行: ppnode generate${plain}"
         fi
     fi
-}
+)
 
 parse_args "$@"
-echo -e "${green}开始安装${plain}"
-install_base
+if [[ ! -f $node_dir/ppnode ]]; then
+    echo -e "${green}开始安装${plain}"
+    install_base
+fi
 install_ppnode "$VERSION_ARG"
