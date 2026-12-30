@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/conf"
@@ -58,6 +60,95 @@ func TestTrafficRetriesAndSurvivesRemovedNode(t *testing.T) {
 	got := requests[1].Traffic
 	if len(got) != 1 || got[0].Upload != 15 || got[0].Download != 27 {
 		t.Fatalf("retry = %+v", got)
+	}
+}
+
+func TestTrafficAcceptsDeltasDuringReport(t *testing.T) {
+	for _, outcome := range []string{"ack", "retry", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			requests := make(chan panel.ServerPushUserTrafficRequest, 4)
+			release := make(chan struct{})
+			var count atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req panel.ServerPushUserTrafficRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				first := count.Add(1) == 1
+				requests <- req
+				if first {
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					if outcome == "retry" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				}
+				fmt.Fprint(w, `{"code":200}`)
+			}))
+			defer server.Close()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			client, err := panel.NewNodeClient(&conf.NodeApiConfig{APIHost: server.URL, NodeType: "mieru"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			queue := newTrafficQueue()
+			first := panel.UserTraffic{UID: 7, Upload: 10, Download: 20}
+			fresh := panel.UserTraffic{UID: 7, Upload: 5, Download: 7}
+			queue.add(client, []panel.UserTraffic{first})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reported := make(chan error, 1)
+			go func() { reported <- queue.report(ctx) }()
+			assertNext := func(want panel.UserTraffic) {
+				t.Helper()
+				select {
+				case req := <-requests:
+					if len(req.Traffic) != 1 || req.Traffic[0] != want {
+						t.Fatalf("reported %+v, want %+v", req.Traffic, want)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing panel request")
+				}
+			}
+			assertNext(first)
+			added := make(chan struct{})
+			go func() {
+				queue.add(client, []panel.UserTraffic{fresh})
+				close(added)
+			}()
+			select {
+			case <-added:
+			case <-time.After(time.Second):
+				t.Fatal("adding traffic waited for the slow panel request")
+			}
+			if outcome == "cancel" {
+				cancel()
+			} else {
+				unblock()
+			}
+			if err := <-reported; (err == nil) != (outcome == "ack") {
+				t.Fatalf("first report: %v (outcome %s)", err, outcome)
+			}
+			if err := queue.report(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := fresh
+			if outcome != "ack" {
+				want.Upload += first.Upload
+				want.Download += first.Download
+			}
+			assertNext(want)
+			if err := queue.report(t.Context()); err != nil || count.Load() != 2 {
+				t.Fatalf("extra report: count=%d err=%v", count.Load(), err)
+			}
+		})
 	}
 }
 

@@ -19,12 +19,21 @@ type trafficBatch struct {
 	users  map[int]panel.UserTraffic
 }
 
+func (b *trafficBatch) add(delta panel.UserTraffic) {
+	value := b.users[delta.UID]
+	value.UID = delta.UID
+	value.Upload += delta.Upload
+	value.Download += delta.Download
+	b.users[delta.UID] = value
+}
+
 // trafficQueue survives core replacement, including reports for removed nodes.
 // The panel has no idempotency key, so failed/ambiguous requests are retried with
 // at-least-once delivery; successful batches are removed only after an ACK.
 type trafficQueue struct {
-	mu      sync.Mutex
-	pending map[trafficDestination]*trafficBatch
+	reportMu sync.Mutex // Serializes reports without blocking producers on panel I/O.
+	mu       sync.Mutex
+	pending  map[trafficDestination]*trafficBatch
 }
 
 func newTrafficQueue() *trafficQueue {
@@ -45,21 +54,28 @@ func (q *trafficQueue) add(client *panel.NodeClient, traffic []panel.UserTraffic
 	}
 	batch.client = client
 	for _, delta := range traffic {
-		value := batch.users[delta.UID]
-		value.UID = delta.UID
-		value.Upload += delta.Upload
-		value.Download += delta.Download
-		batch.users[delta.UID] = value
+		batch.add(delta)
 	}
 }
 
 func (q *trafficQueue) report(ctx context.Context) error {
+	q.reportMu.Lock()
+	defer q.reportMu.Unlock()
+
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	batches := q.pending
+	if len(batches) == 0 {
+		q.mu.Unlock()
+		return nil
+	}
+	q.pending = make(map[trafficDestination]*trafficBatch)
+	q.mu.Unlock()
+	defer q.restore(batches)
+
 	var result error
-	for key, batch := range q.pending {
-		if ctx.Err() != nil {
-			return errors.Join(result, ctx.Err())
+	for key, batch := range batches {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(result, err)
 		}
 		traffic := make([]panel.UserTraffic, 0, len(batch.users))
 		for _, value := range batch.users {
@@ -69,9 +85,26 @@ func (q *trafficQueue) report(ctx context.Context) error {
 			result = errors.Join(result, err)
 			continue
 		}
-		delete(q.pending, key)
+		delete(batches, key)
 	}
 	return result
+}
+
+func (q *trafficQueue) restore(unacked map[trafficDestination]*trafficBatch) {
+	if len(unacked) == 0 {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for key, batch := range unacked {
+		if current := q.pending[key]; current != nil {
+			for _, delta := range batch.users {
+				current.add(delta)
+			}
+		} else {
+			q.pending[key] = batch
+		}
+	}
 }
 
 func (c *Controller) collectTraffic(threshold int) []panel.UserTraffic {
