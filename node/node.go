@@ -51,7 +51,7 @@ func NewWithVersion(core *vCore.XrayCore, config *conf.Conf, serverconfig *panel
 	seen := make(map[protocolKey]bool, len(*serverconfig.Data.Protocols))
 	for _, nodeconfig := range *serverconfig.Data.Protocols {
 		if !panel.IsSupportedProtocol(nodeconfig.Type) {
-			logx.Component("node").WithField("protocol", nodeconfig.Type).Warn("节点不支持该协议，已跳过对应配置")
+			logx.Component("node").WithField("protocol", nodeconfig.Type).Warn("unsupported protocol skipped")
 			continue
 		}
 		key := protocolIdentity(&nodeconfig)
@@ -139,21 +139,17 @@ func (n *Node) Start() error {
 		if !n.controllers[i].info.Protocol.Enable {
 			continue
 		}
-		err := n.controllers[i].Start()
-		if err != nil {
+		controller := n.controllers[i]
+		if err := controller.Start(); err != nil {
 			_ = n.Stop()
-			return fmt.Errorf("启动节点 [%s-%s-%d] 失败: %s",
-				n.controllers[i].apiClient.APIHost,
-				n.controllers[i].info.Type,
-				n.controllers[i].info.Id,
-				err)
+			return fmt.Errorf("start protocol node %s: %w", logx.SafeNodeTag(controller.tag), err)
 		}
 	}
 	for _, controller := range n.mieruNodes {
 		if controller.info.Protocol.Enable {
 			if err := controller.Start(); err != nil {
 				_ = n.Stop()
-				return fmt.Errorf("start mieru node %s: %w", controller.tag, err)
+				return fmt.Errorf("start mieru node %s: %w", logx.SafeNodeTag(controller.tag), err)
 			}
 		}
 	}
@@ -222,7 +218,7 @@ func (n *Node) Close() {
 			continue
 		}
 		if err := c.Close(); err != nil {
-			logx.Node(c.tag).WithError(err).Error("关闭节点控制器失败")
+			logx.Node(c.tag).WithError(err).Error("close node controller failed")
 		}
 	}
 	n.controllers = nil
@@ -232,7 +228,7 @@ func (n *Node) Close() {
 			continue
 		}
 		if err := m.Close(); err != nil {
-			logx.Node(m.tag).WithError(err).Error("关闭 mieru 节点失败")
+			logx.Node(m.tag).WithError(err).Error("close mieru node failed")
 		}
 	}
 	n.mieruNodes = nil

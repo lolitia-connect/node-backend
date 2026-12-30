@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
 )
@@ -12,13 +13,16 @@ import (
 func (v *XrayCore) removeInbound(tag string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return v.ihm.RemoveHandler(ctx, tag)
+	if err := v.ihm.RemoveHandler(ctx, tag); err != nil {
+		return logx.RedactError("remove xray inbound handler", err)
+	}
+	return nil
 }
 
 func (v *XrayCore) addInbound(config *core.InboundHandlerConfig) error {
 	rawHandler, err := core.CreateObject(v.Server, config)
 	if err != nil {
-		return err
+		return logx.RedactError("create xray inbound handler", err)
 	}
 	handler, ok := rawHandler.(inbound.Handler)
 	if !ok {

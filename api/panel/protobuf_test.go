@@ -34,6 +34,48 @@ func writeProtobuf(t *testing.T, writer http.ResponseWriter, message proto.Messa
 	_, _ = writer.Write(body)
 }
 
+func TestPanelFailureDiagnosticsOmitSensitiveInput(t *testing.T) {
+	const secret = "fixture-secret"
+	fixtures := []struct {
+		name, want string
+		serve      http.HandlerFunc
+	}{
+		{"http status", "http status 503", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, r.URL.RawQuery, http.StatusServiceUnavailable)
+		}},
+		{"json envelope", "panel error code 401", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(responseEnvelope{Code: 401, Msg: r.URL.RawQuery})
+		}},
+		{"protobuf envelope", "panel error code 401", func(w http.ResponseWriter, r *http.Request) {
+			writeProtobuf(t, w, &serverv1.Result{Code: 401, Message: r.URL.RawQuery})
+		}},
+		{"invalid redirect", "http request failed", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "/invalid%xx?"+r.URL.RawQuery)
+			w.WriteHeader(http.StatusFound)
+		}},
+	}
+	for _, fixture := range fixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("secret_key") != secret {
+					t.Error("fixture request did not include the secret")
+				}
+				fixture.serve(w, r)
+			}))
+			httpClient := server.Client()
+			client, err := NewNodeClient(&conf.NodeApiConfig{APIHost: server.URL, NodeType: "vless", SecretKey: secret})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.Client.SetTransport(httpClient.Transport)
+			err = client.ReportNodeStatusContext(t.Context(), &NodeStatus{})
+			if err == nil || !strings.Contains(err.Error(), fixture.want) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "secret_key") {
+				t.Fatalf("report failure = %v, want %q without query data", err, fixture.want)
+			}
+		})
+	}
+}
+
 func TestServerClientUsesProtobuf(t *testing.T) {
 	server := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/v2/server/7" {

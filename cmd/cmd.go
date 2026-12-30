@@ -13,6 +13,6 @@ var command = &cobra.Command{
 func Run() {
 	err := command.Execute()
 	if err != nil {
-		logx.Component("server").WithError(err).Error("执行命令失败")
+		logx.Component("server").WithError(err).Error("execute command failed")
 	}
 }

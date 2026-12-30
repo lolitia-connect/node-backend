@@ -61,7 +61,7 @@ func (t *Task) execute(parent context.Context) {
 	case err = <-done:
 	case <-ctx.Done():
 		if parent.Err() == nil && t.ReloadCh != nil {
-			logx.Task(t.Name).Warn("任务执行超时，已投递重载信号")
+			logx.Task(t.Name).Warn("periodic task timed out")
 			select {
 			case t.ReloadCh <- struct{}{}:
 			default:
@@ -72,7 +72,7 @@ func (t *Task) execute(parent context.Context) {
 		err = <-done
 	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		logx.Task(t.Name).WithError(err).Error("任务执行失败")
+		logx.Task(t.Name).WithError(err).Error("periodic task failed")
 	}
 }
 

@@ -14,7 +14,7 @@ import (
 func nodeUpdateEndpointURL(apiHost, endpoint string, serverID int, secretKey string) (string, error) {
 	base, err := url.Parse(strings.TrimRight(apiHost, "/"))
 	if err != nil || base.Scheme == "" || base.Host == "" {
-		return "", fmt.Errorf("无效的节点 API 地址")
+		return "", fmt.Errorf("invalid node api address")
 	}
 	base.Path = strings.TrimRight(base.Path, "/") + endpoint
 	query := base.Query()
@@ -31,7 +31,7 @@ func (c *ServerClient) openDownlink(ctx context.Context, path string, stream boo
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, fmt.Errorf("创建下发请求失败: %s", path)
+		return nil, fmt.Errorf("%s: create downlink request failed", path)
 	}
 	client := *c.Client.GetClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -43,17 +43,17 @@ func (c *ServerClient) openDownlink(ctx context.Context, path string, stream boo
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("访问 %s 失败: %w", path, requestError(err))
+		return nil, requestError(path, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, fmt.Errorf("访问 %s 失败: HTTP %d", path, resp.StatusCode)
+		return nil, fmt.Errorf("%s: http status %d", path, resp.StatusCode)
 	}
 	if stream {
 		mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		if err != nil || mediaType != "text/event-stream" {
 			resp.Body.Close()
-			return nil, fmt.Errorf("%s 返回无效 SSE Content-Type", path)
+			return nil, fmt.Errorf("%s: invalid sse content type", path)
 		}
 	}
 	return resp.Body, nil

@@ -185,7 +185,7 @@ func getCore(c *conf.Conf, serverconfig *panel.ServerConfigResponse) (*core.Inst
 	}
 	server, err := core.New(config)
 	if err != nil {
-		return nil, fmt.Errorf("create Xray instance: %w", err)
+		return nil, logx.RedactError("create xray instance", err)
 	}
 	return server, nil
 }
@@ -224,11 +224,11 @@ func (c *XrayCore) SetServerConfigPolling(enabled bool) {
 func (c *XrayCore) ServerConfigMonitor(ctx context.Context) (err error) {
 	newServerConfig, err := panel.GetServerConfig(ctx, c.Client)
 	if err != nil {
-		logx.Component("xray").WithError(err).Error("获取服务端配置失败")
+		logx.Component("xray").WithError(err).Error("fetch server configuration failed")
 		return nil
 	}
 	if newServerConfig != nil {
-		logx.Component("xray").Info("检测到服务端配置变更，已投递重载信号")
+		logx.Component("xray").Info("server configuration changed")
 		// Non-blocking signal to avoid goroutine stuck when channel is full or nil
 		if c.ReloadCh != nil {
 			select {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -22,19 +23,19 @@ func (c *NodeClient) GetUserAlive(ctx context.Context) (map[int]int, error) {
 	}
 	r, err := req.Get(path)
 	if err != nil {
-		return nil, fmt.Errorf("get online devices: %w", err)
+		return nil, requestError(path, err)
 	}
 	if r.StatusCode() == http.StatusNotFound || r.StatusCode() == http.StatusMethodNotAllowed {
 		return nil, ErrDeviceAPIUnsupported
 	}
-	if err := checkPanelResponse(r, c.APIHost+path); err != nil {
+	if err := checkPanelResponse(r, path); err != nil {
 		return nil, err
 	}
 	var alive map[int]int
 	if isProtobufResponse(r) {
 		var message serverv1.GetServerAliveListResponse
 		if err := proto.Unmarshal(r.Body(), &message); err != nil {
-			return nil, err
+			return nil, logx.RedactError("decode protobuf online device list", err)
 		}
 		if message.Data == nil {
 			return nil, fmt.Errorf("missing online device data")
@@ -52,7 +53,7 @@ func (c *NodeClient) GetUserAlive(ctx context.Context) (map[int]int, error) {
 			Data  *AliveMap   `json:"data"`
 		}
 		if err := json.Unmarshal(r.Body(), &message); err != nil {
-			return nil, err
+			return nil, logx.RedactError("decode json online device list", err)
 		}
 		alive = message.Alive
 		if message.Data != nil {
@@ -86,9 +87,9 @@ func (c *NodeClient) ClaimDevice(ctx context.Context, id int, ip string) (bool, 
 	}
 	r, err := req.Post(path)
 	if err != nil {
-		return false, 0, fmt.Errorf("claim device: %w", err)
+		return false, 0, requestError(path, err)
 	}
-	if err := checkPanelResponse(r, c.APIHost+path); err != nil {
+	if err := checkPanelResponse(r, path); err != nil {
 		return false, 0, withRetryAfter(err, r.Header().Get("Retry-After"), time.Now())
 	}
 	var allowed bool
@@ -96,7 +97,7 @@ func (c *NodeClient) ClaimDevice(ctx context.Context, id int, ip string) (bool, 
 	if isProtobufResponse(r) {
 		var message serverv1.ClaimServerDeviceResponse
 		if err := proto.Unmarshal(r.Body(), &message); err != nil {
-			return false, 0, err
+			return false, 0, logx.RedactError("decode protobuf device claim", err)
 		}
 		if message.Data == nil {
 			return false, 0, fmt.Errorf("missing device claim data")
@@ -108,7 +109,7 @@ func (c *NodeClient) ClaimDevice(ctx context.Context, id int, ip string) (bool, 
 			TTLSeconds int64 `json:"ttl_seconds"`
 		}
 		if err := json.Unmarshal(r.Body(), &message); err != nil {
-			return false, 0, err
+			return false, 0, logx.RedactError("decode json device claim", err)
 		}
 		if message.Allowed == nil {
 			return false, 0, fmt.Errorf("missing device claim decision")

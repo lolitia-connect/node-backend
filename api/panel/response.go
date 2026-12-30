@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/go-resty/resty/v2"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 )
 
 type responseEnvelope struct {
@@ -14,38 +14,36 @@ type responseEnvelope struct {
 	Msg  string `json:"msg"`
 }
 
-func checkHTTPResponse(r *resty.Response, url string) error {
+// Panel responses can echo request parameters and configuration. Return only status or envelope codes.
+func checkHTTPResponse(r *resty.Response, path string) error {
 	if r == nil {
-		return fmt.Errorf("服务端返回为空")
+		return fmt.Errorf("%s: empty panel response", path)
 	}
 	if r.StatusCode() >= http.StatusBadRequest {
-		return fmt.Errorf("访问 %s 失败: %s", url, string(r.Body()))
+		return fmt.Errorf("%s: http status %d", path, r.StatusCode())
 	}
 	return nil
 }
 
-func checkPanelEnvelope(code int, msg, url string) error {
+func checkPanelEnvelope(code int, path string) error {
 	if code == 0 || code == http.StatusOK {
 		return nil
 	}
-	if strings.TrimSpace(msg) == "" {
-		msg = "面板返回错误"
-	}
-	return fmt.Errorf("访问 %s 失败: code=%d msg=%s", url, code, msg)
+	return fmt.Errorf("%s: panel error code %d", path, code)
 }
 
-func checkPanelResponse(r *resty.Response, url string) error {
+func checkPanelResponse(r *resty.Response, path string) error {
 	if isProtobufResponse(r) {
 		result, err := unmarshalProtobufResult(r.Body())
 		if err != nil {
 			return err
 		}
-		if err := checkHTTPResponse(r, url); err != nil {
+		if err := checkHTTPResponse(r, path); err != nil {
 			return err
 		}
-		return checkPanelEnvelope(int(result.Code), result.Message, url)
+		return checkPanelEnvelope(int(result.Code), path)
 	}
-	if err := checkHTTPResponse(r, url); err != nil {
+	if err := checkHTTPResponse(r, path); err != nil {
 		return err
 	}
 	body := r.Body()
@@ -54,7 +52,7 @@ func checkPanelResponse(r *resty.Response, url string) error {
 	}
 	var resp responseEnvelope
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return fmt.Errorf("解码响应体失败: %w", err)
+		return logx.RedactError("decode panel response", err)
 	}
-	return checkPanelEnvelope(resp.Code, resp.Msg, url)
+	return checkPanelEnvelope(resp.Code, path)
 }

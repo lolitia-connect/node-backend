@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -143,12 +144,11 @@ func GetServerConfig(ctx context.Context, c *ServerClient) (*ServerConfigRespons
 	}
 	r, err := request.Get(path)
 
-	// 优先检查错误,避免处理无效响应
 	if err != nil {
-		return nil, fmt.Errorf("访问 %s 失败: %w", path, requestError(err))
+		return nil, requestError(path, err)
 	}
 
-	if err := checkHTTPResponse(r, client.BaseURL+path); err != nil {
+	if err := checkHTTPResponse(r, path); err != nil {
 		return nil, err
 	}
 
@@ -166,7 +166,7 @@ func GetServerConfig(ctx context.Context, c *ServerClient) (*ServerConfigRespons
 	if isProtobufResponse(r) {
 		message := &serverv1.QueryServerProtocolConfigResponse{}
 		if err := proto.Unmarshal(body, message); err != nil {
-			return nil, fmt.Errorf("解码 Protobuf 响应体失败: %w", err)
+			return nil, logx.RedactError("decode protobuf server configuration", err)
 		}
 		resp = serverConfigResponseFromProtobuf(message)
 		if message.Data != nil && len(message.Data.Protocols) > 0 && !c.useJSONConfig {
@@ -176,20 +176,20 @@ func GetServerConfig(ctx context.Context, c *ServerClient) (*ServerConfigRespons
 			return GetServerConfig(ctx, c)
 		}
 	} else if err := json.Unmarshal(body, resp); err != nil {
-		return nil, fmt.Errorf("解码响应体失败: %s", err)
+		return nil, logx.RedactError("decode json server configuration", err)
 	}
 	if !c.useJSONConfig {
 		c.UseProtobuf = isProtobufResponse(r)
 	}
 	resp.UseProtobuf = c.UseProtobuf
-	if err := checkPanelEnvelope(resp.Code, resp.Msg, client.BaseURL+path); err != nil {
+	if err := checkPanelEnvelope(resp.Code, path); err != nil {
 		return nil, err
 	}
 	if resp.Data == nil {
-		return nil, fmt.Errorf("服务端配置为空")
+		return nil, fmt.Errorf("missing server configuration")
 	}
 	if resp.Data.Protocols == nil {
-		return nil, fmt.Errorf("协议配置为空")
+		return nil, fmt.Errorf("missing protocol configuration")
 	}
 	if etag := r.Header().Get("ETag"); etag != "" {
 		c.ServerConfigEtag = etag

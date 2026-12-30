@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/core/protocol/nowhere"
 	tuiccompat "github.com/perfect-panel/ppanel-node/core/transport/tuic"
 	"github.com/xtls/xray-core/app/proxyman"
@@ -103,7 +104,7 @@ func Build(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerConfig, er
 	in.Tag = tag
 	built, err := in.Build()
 	if err != nil {
-		return nil, err
+		return nil, logx.RedactError("build xray inbound configuration", err)
 	}
 	if nodeInfo.Type == "tuic" {
 		value, err := built.ReceiverSettings.GetInstance()

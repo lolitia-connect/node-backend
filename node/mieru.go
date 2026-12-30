@@ -86,7 +86,7 @@ func (c *MieruController) Prepare() error {
 	} else {
 		users, err := c.apiClient.GetUserList(context.Background())
 		if err != nil {
-			return fmt.Errorf("mieru %s: get user list: %w", c.tag, err)
+			return fmt.Errorf("mieru %s: get user list: %w", logx.SafeNodeTag(c.tag), err)
 		}
 		c.userList = users
 	}
@@ -104,7 +104,7 @@ func (c *MieruController) Start() error {
 	defer c.mu.Unlock()
 
 	if c.running {
-		return fmt.Errorf("mieru node %s is already running", c.tag)
+		return fmt.Errorf("mieru node %s is already running", logx.SafeNodeTag(c.tag))
 	}
 
 	mieruUsers := buildMieruUsers(c.userList)
@@ -115,7 +115,10 @@ func (c *MieruController) Start() error {
 	}
 	c.running = true
 	c.startTasks()
-	logx.Mieru(c.tag).Infof("mieru node started on port %d with %d users", c.info.Protocol.Port, len(c.userList))
+	logx.Mieru(c.tag).WithFields(map[string]any{
+		"port":       c.info.Protocol.Port,
+		"user_count": len(c.userList),
+	}).Info("mieru node started")
 	return nil
 }
 
@@ -141,7 +144,7 @@ func (c *MieruController) startProxy(mieruUsers map[string]*appctlpb.User) error
 	mtu := common.DefaultMTU
 	endpoints, err := appctlcommon.AddrPortToUnderlayProperties("", []*appctlpb.PortBinding{portBinding}, mtu)
 	if err != nil {
-		return fmt.Errorf("mieru %s: create endpoints error: %w", c.tag, err)
+		return fmt.Errorf("mieru %s: create endpoints error: %w", logx.SafeNodeTag(c.tag), err)
 	}
 
 	// Create mieru mux (server mode), apply multiplex/traffic pattern from panel config
@@ -162,14 +165,14 @@ func (c *MieruController) startProxy(mieruUsers map[string]*appctlpb.User) error
 	}
 	socks5Srv, err := socks5.New(socks5Config)
 	if err != nil {
-		return fmt.Errorf("mieru %s: create socks5 server error: %w", c.tag, err)
+		return fmt.Errorf("mieru %s: create socks5 server error: %w", logx.SafeNodeTag(c.tag), err)
 	}
 
 	// Start the mux
 	if err := mux.Start(); err != nil {
 		_ = mux.Close()
 		_ = socks5Srv.Close()
-		return fmt.Errorf("mieru %s: start mux error: %w", c.tag, err)
+		return fmt.Errorf("mieru %s: start mux error: %w", logx.SafeNodeTag(c.tag), err)
 	}
 
 	c.mux = mux
@@ -217,7 +220,7 @@ func (c *MieruController) Stop() error {
 	}
 	if mux != nil {
 		if err := mux.Close(); err != nil {
-			logx.Mieru(c.tag).WithError(err).Warn("close mux error")
+			logx.Mieru(c.tag).WithError(err).Warn("close mieru mux failed")
 		}
 	}
 	if done != nil {
@@ -244,7 +247,7 @@ func (c *MieruController) startTasks() {
 		Execute: c.reportOnline,
 	}
 	_ = c.userReportPeriodic.Start(false)
-	logx.Mieru(c.tag).Info("mieru 用户流量报告任务已启动")
+	logx.Mieru(c.tag).Info("user traffic reporting task started")
 	_ = c.onlinePeriodic.Start(false)
 }
 
@@ -257,13 +260,13 @@ func (c *MieruController) newUserListMonitorTask() *task.Task {
 func (c *MieruController) startUserListMonitor() {
 	c.userListMonitorPeriodic = c.newUserListMonitorTask()
 	_ = c.userListMonitorPeriodic.Start(false)
-	logx.Mieru(c.tag).Info("mieru 用户列表监控任务已启动")
+	logx.Mieru(c.tag).Info("user list polling started")
 }
 
 func (c *MieruController) userListMonitor(ctx context.Context) error {
 	newU, err := c.apiClient.GetUserList(ctx)
 	if err != nil {
-		logx.Mieru(c.tag).WithError(err).Error("mieru: get user list failed")
+		logx.Mieru(c.tag).WithError(err).Error("fetch user list failed")
 		return nil
 	}
 	return c.ApplyUserSnapshot(newU)
@@ -302,7 +305,7 @@ func (c *MieruController) ApplyUserSnapshot(newU []panel.UserInfo) error {
 			}
 		}
 
-		logx.Mieru(c.tag).Infof("mieru 认证用户已更新: 当前 %d 个", len(userIDs))
+		logx.Mieru(c.tag).WithField("user_count", len(userIDs)).Info("authentication users updated")
 	}
 	c.userList = newU
 	c.mu.Unlock()
@@ -379,7 +382,7 @@ func buildMieruUsers(userList []panel.UserInfo) map[string]*appctlpb.User {
 	mieruUsers := make(map[string]*appctlpb.User, len(userList))
 	for _, u := range userList {
 		if u.Uuid == "" {
-			logx.Component("mieru").WithField("user_id", u.Id).Error("user UUID is empty, skipping")
+			logx.Component("mieru").WithField("user_id", u.Id).Error("user skipped due to missing uuid")
 			continue
 		}
 		password := u.Uuid
@@ -520,7 +523,7 @@ func buildTrafficPattern(multiplex string) *trafficpattern.Config {
 	}
 	tp, err := trafficpattern.NewConfig(pattern)
 	if err != nil {
-		logx.Component("mieru").WithError(err).Warn("buildTrafficPattern: invalid pattern, using default")
+		logx.Component("mieru").WithError(err).Warn("invalid traffic pattern using default")
 		return nil
 	}
 	return tp

@@ -53,3 +53,14 @@ func TestScopedFields(t *testing.T) {
 		t.Fatalf("task field = %v, want sync", got)
 	}
 }
+
+func TestNodeLogTagOmitsEndpointCredentials(t *testing.T) {
+	entry := Xray("[https://user:password@[2001:db8::1]:8443/panel?secret_key=fixture#fragment]-vless(edge):19")
+	want := "[https://[2001:db8::1]:8443/panel]-vless(edge):19"
+	if got := entry.Data[FieldNodeTag]; got != want {
+		t.Fatalf("node_tag = %v, want %s", got, want)
+	}
+	if got := entry.Data[FieldComponent]; got != "xray" {
+		t.Fatalf("component = %v, want xray", got)
+	}
+}

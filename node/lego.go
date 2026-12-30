@@ -27,6 +27,7 @@ import (
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/common/file"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 )
 
 type Lego struct {
@@ -42,7 +43,7 @@ func NewLego(info *panel.NodeInfo) (*Lego, error) {
 	user, err := newLegoUser(acmeAccountPath(filepath.Dir(certFile), caDirURL),
 		strings.TrimSpace(info.ACMEEmail), caDirURL)
 	if err != nil {
-		return nil, fmt.Errorf("create user error: %s", err)
+		return nil, fmt.Errorf("initialize acme account: %w", err)
 	}
 	c := lego.NewConfig(user)
 	if caDirURL != "" {
@@ -51,7 +52,7 @@ func NewLego(info *panel.NodeInfo) (*Lego, error) {
 	c.Certificate.KeyType = certcrypto.EC256
 	client, err := lego.NewClient(c)
 	if err != nil {
-		return nil, err
+		return nil, logx.RedactError("create acme client", err)
 	}
 	l := Lego{
 		client: client,
@@ -59,7 +60,7 @@ func NewLego(info *panel.NodeInfo) (*Lego, error) {
 	}
 	err = l.SetProvider()
 	if err != nil {
-		return nil, fmt.Errorf("set provider error: %s", err)
+		return nil, fmt.Errorf("configure acme challenge provider: %w", err)
 	}
 	return &l, nil
 }
@@ -96,11 +97,11 @@ func (l *Lego) SetProvider() error {
 		defer restore()
 		p, err := dns.NewDNSChallengeProviderByName(l.info.Protocol.CertDNSProvider)
 		if err != nil {
-			return fmt.Errorf("create dns challenge provider error: %s", err)
+			return logx.RedactError("create dns challenge provider", err)
 		}
 		err = l.client.Challenge.SetDNS01Provider(p)
 		if err != nil {
-			return fmt.Errorf("set dns provider error: %s", err)
+			return logx.RedactError("set dns challenge provider", err)
 		}
 	}
 	return nil
@@ -108,7 +109,9 @@ func (l *Lego) SetProvider() error {
 
 func applyDNSEnvironment(raw string) (func(), error) {
 	env := make(map[string]string)
+	lineNumber := 0
 	for line := range strings.SplitSeq(raw, "\n") {
+		lineNumber++
 		line = strings.TrimSuffix(line, "\r")
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -116,11 +119,11 @@ func applyDNSEnvironment(raw string) (func(), error) {
 		}
 		name, value, ok := strings.Cut(line, "=")
 		if !ok {
-			return nil, fmt.Errorf("invalid DNS environment line %q", line)
+			return nil, fmt.Errorf("invalid dns environment assignment on line %d", lineNumber)
 		}
 		name = strings.TrimSpace(name)
 		if name == "" {
-			return nil, fmt.Errorf("DNS environment variable name is empty")
+			return nil, fmt.Errorf("dns environment variable name is empty")
 		}
 		env[name] = value
 	}
@@ -141,7 +144,7 @@ func applyDNSEnvironment(raw string) (func(), error) {
 					_ = os.Unsetenv(restoreName)
 				}
 			}
-			return nil, fmt.Errorf("set DNS environment variable %q: %w", name, err)
+			return nil, logx.RedactError("set dns environment variable", err)
 		}
 	}
 
@@ -163,7 +166,7 @@ func (l *Lego) CreateCert() (err error) {
 	}
 	certificates, err := l.client.Certificate.Obtain(request)
 	if err != nil {
-		return fmt.Errorf("obtain certificate error: %s", err)
+		return logx.RedactError("obtain acme certificate", err)
 	}
 	err = l.writeCert(certificates)
 	if err != nil {
@@ -213,7 +216,7 @@ func (l *Lego) RenewCert() (bool, error) {
 		PrivateKey:  keyPEM,
 	}, true, false, "")
 	if err != nil {
-		return false, err
+		return false, logx.RedactError("renew acme certificate", err)
 	}
 	if err := l.writeCert(res); err != nil {
 		return false, fmt.Errorf("write certificate error: %w", err)
@@ -291,11 +294,11 @@ func registerUser(user *User, path string, caDirURL string) error {
 	}
 	client, err := lego.NewClient(c)
 	if err != nil {
-		return fmt.Errorf("create lego client error: %s", err)
+		return logx.RedactError("create acme registration client", err)
 	}
 	reg, err := client.Registration.Register(registration.RegisterOptions{TermsOfServiceAgreed: true})
 	if err != nil {
-		return err
+		return logx.RedactError("register acme account", err)
 	}
 	user.Registration = reg
 	err = user.Save(path)
@@ -362,7 +365,7 @@ func (u *User) Load(path string) error {
 
 	err = json.Unmarshal(data, u)
 	if err != nil {
-		return fmt.Errorf("unmarshal json error: %s", err)
+		return logx.RedactError("decode acme account file", err)
 	}
 	if u.KeyEncoded == "" {
 		return errors.New("ACME account private key is missing")

@@ -10,6 +10,7 @@ import (
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/common/counter"
 	"github.com/perfect-panel/ppanel-node/common/format"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/core/app/dispatcher"
 	"github.com/perfect-panel/ppanel-node/core/protocol/nowhere"
 	"github.com/xtls/xray-core/common/protocol"
@@ -30,15 +31,15 @@ func (v *XrayCore) GetUserManager(tag string) (proxy.UserManager, error) {
 	defer cancel()
 	handler, err := v.ihm.GetHandler(ctx, tag)
 	if err != nil {
-		return nil, fmt.Errorf("no such inbound tag: %s", err)
+		return nil, logx.RedactError("get xray inbound handler", err)
 	}
 	inboundInstance, ok := handler.(proxy.GetInbound)
 	if !ok {
-		return nil, fmt.Errorf("handler %s is not implement proxy.GetInbound", tag)
+		return nil, fmt.Errorf("handler %s does not implement proxy.GetInbound", logx.SafeNodeTag(tag))
 	}
 	userManager, ok := inboundInstance.GetInbound().(proxy.UserManager)
 	if !ok {
-		return nil, fmt.Errorf("handler %s is not implement proxy.UserManager", tag)
+		return nil, fmt.Errorf("handler %s does not implement proxy.UserManager", logx.SafeNodeTag(tag))
 	}
 	return userManager, nil
 }
@@ -63,7 +64,7 @@ func (vc *XrayCore) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeIn
 		err = batch.RemoveUsers(ctx, emails)
 		cancel()
 		if err != nil {
-			return err
+			return logx.RedactError("remove xray users", err)
 		}
 	}
 	for i := range users {
@@ -73,7 +74,7 @@ func (vc *XrayCore) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeIn
 			err = userManager.RemoveUser(ctx, user)
 			cancel()
 			if err != nil {
-				return err
+				return logx.RedactError("remove xray user", err)
 			}
 		}
 		delete(vc.users.uidMap, user)
@@ -179,7 +180,7 @@ func (v *XrayCore) AddUsers(p *AddUsersParams) (added int, err error) {
 	for _, u := range users {
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
-			return 0, err
+			return 0, logx.RedactError("decode xray user account", err)
 		}
 		parsed = append(parsed, mUser)
 	}
@@ -190,7 +191,7 @@ func (v *XrayCore) AddUsers(p *AddUsersParams) (added int, err error) {
 		err = batch.AddUsers(ctx, parsed)
 		cancel()
 		if err != nil {
-			return 0, err
+			return 0, logx.RedactError("add xray users", err)
 		}
 		for i, user := range parsed {
 			v.users.uidMap[user.Email] = p.Users[i].Id
@@ -202,7 +203,7 @@ func (v *XrayCore) AddUsers(p *AddUsersParams) (added int, err error) {
 		err = man.AddUser(ctx, mUser)
 		cancel()
 		if err != nil {
-			return 0, err
+			return 0, logx.RedactError("add xray user", err)
 		}
 		v.users.uidMap[mUser.Email] = p.Users[i].Id
 	}

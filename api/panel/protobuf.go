@@ -1,12 +1,12 @@
 package panel
 
 import (
-	"fmt"
 	"mime"
 	"strings"
 
 	"github.com/go-resty/resty/v2"
 	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -15,7 +15,7 @@ const protobufContentType = "application/protobuf"
 func setProtobufRequestBody(request *resty.Request, message proto.Message) error {
 	body, err := proto.Marshal(message)
 	if err != nil {
-		return fmt.Errorf("编码 Protobuf 请求失败: %w", err)
+		return logx.RedactError("encode protobuf request", err)
 	}
 	request.SetBody(body).
 		SetHeader("Content-Type", protobufContentType).
@@ -38,7 +38,7 @@ func isProtobufResponse(response *resty.Response) bool {
 func unmarshalProtobufResult(body []byte) (*serverv1.Result, error) {
 	result := &serverv1.Result{}
 	if err := proto.Unmarshal(body, result); err != nil {
-		return nil, fmt.Errorf("解码 Protobuf 响应体失败: %w", err)
+		return nil, logx.RedactError("decode protobuf panel response", err)
 	}
 	return result, nil
 }

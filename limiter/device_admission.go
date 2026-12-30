@@ -118,7 +118,7 @@ func (l *Limiter) runDeviceClaim(ctx context.Context, key deviceClaimKey, claim 
 	defer func() {
 		l.aliveMu.Unlock()
 		if logErr != nil {
-			logx.Component("limiter").WithField("uid", key.uid).WithError(logErr).Warn("申请设备名额失败")
+			logx.Component("limiter").WithField("user_id", key.uid).WithError(logErr).Warn("claim device failed")
 		}
 	}()
 	a := &l.admission

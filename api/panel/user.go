@@ -6,9 +6,9 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
-	"path"
 
 	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -51,8 +51,11 @@ func (c *NodeClient) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		ForceContentType("application/json").
 		SetDoNotParseResponse(true).
 		Get(p)
+	if err != nil {
+		return nil, requestError(p, err)
+	}
 	if r == nil || r.RawResponse == nil {
-		return nil, fmt.Errorf("服务端响应为空")
+		return nil, fmt.Errorf("%s: empty panel response", p)
 	}
 	defer r.RawResponse.Body.Close()
 
@@ -60,12 +63,8 @@ func (c *NodeClient) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		return nil, nil
 	}
 
-	if err != nil {
-		return nil, fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
-	}
-	if r.StatusCode() >= 400 {
-		body := r.Body()
-		return nil, fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), string(body))
+	if err := checkHTTPResponse(r, p); err != nil {
+		return nil, err
 	}
 	users, err := decodeUserList(r.RawResponse.Body)
 	if err != nil {
@@ -80,19 +79,19 @@ func decodeUserList(body io.Reader) ([]UserInfo, error) {
 	for {
 		tok, err := dec.ReadToken()
 		if err != nil {
-			return nil, fmt.Errorf("解码用户列表失败: %w", err)
+			return nil, logx.RedactError("decode panel user list", err)
 		}
 		if tok.Kind() == '"' && tok.String() == "users" {
 			break
 		}
 	}
 	if dec.PeekKind() != '[' {
-		return nil, fmt.Errorf(`解码用户列表失败: "users"非数组`)
+		return nil, fmt.Errorf("panel user list is not an array")
 	}
 	// Nil is reserved for HTTP 304; an empty array must revoke all users.
 	users := make([]UserInfo, 0)
 	if err := json.UnmarshalDecode(dec, &users); err != nil {
-		return nil, fmt.Errorf("解码用户列表失败: %w", err)
+		return nil, logx.RedactError("decode panel user list", err)
 	}
 	return users, nil
 }
@@ -105,9 +104,9 @@ func (c *NodeClient) getUserListProtobuf(ctx context.Context) ([]UserInfo, error
 		SetHeader("Accept", protobufContentType).
 		Get(p)
 	if err != nil {
-		return nil, fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return nil, requestError(p, err)
 	}
-	if err := checkHTTPResponse(r, path.Join(c.APIHost+p)); err != nil {
+	if err := checkHTTPResponse(r, p); err != nil {
 		return nil, err
 	}
 	if r.StatusCode() == 304 {
@@ -116,13 +115,13 @@ func (c *NodeClient) getUserListProtobuf(ctx context.Context) ([]UserInfo, error
 
 	message := &serverv1.GetServerUserListResponse{}
 	if err := proto.Unmarshal(r.Body(), message); err != nil {
-		return nil, fmt.Errorf("解码 Protobuf 用户列表失败: %w", err)
+		return nil, logx.RedactError("decode protobuf user list", err)
 	}
-	if err := checkPanelEnvelope(int(message.Code), message.Message, path.Join(c.APIHost+p)); err != nil {
+	if err := checkPanelEnvelope(int(message.Code), p); err != nil {
 		return nil, err
 	}
 	if message.Data == nil {
-		return nil, fmt.Errorf("用户列表为空")
+		return nil, fmt.Errorf("missing panel user list")
 	}
 	users := make([]UserInfo, 0, len(message.Data.Users))
 	for _, user := range message.Data.Users {
@@ -172,9 +171,9 @@ func (c *NodeClient) ReportUserTraffic(ctx context.Context, userTraffic *[]UserT
 		ForceContentType("application/json").
 		Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return requestError(p, err)
 	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
+	return checkPanelResponse(r, p)
 }
 
 func (c *NodeClient) reportUserTrafficProtobuf(ctx context.Context, userTraffic *[]UserTraffic) error {
@@ -193,9 +192,9 @@ func (c *NodeClient) reportUserTrafficProtobuf(ctx context.Context, userTraffic 
 	}
 	r, err := request.Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return requestError(p, err)
 	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
+	return checkPanelResponse(r, p)
 }
 
 func (c *NodeClient) ReportNodeOnlineUsers(ctx context.Context, data *[]OnlineUser) error {
@@ -212,9 +211,9 @@ func (c *NodeClient) ReportNodeOnlineUsers(ctx context.Context, data *[]OnlineUs
 		ForceContentType("application/json").
 		Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return requestError(p, err)
 	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
+	return checkPanelResponse(r, p)
 }
 
 func (c *NodeClient) reportNodeOnlineUsersProtobuf(ctx context.Context, data *[]OnlineUser) error {
@@ -229,7 +228,7 @@ func (c *NodeClient) reportNodeOnlineUsersProtobuf(ctx context.Context, data *[]
 	}
 	r, err := request.Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return requestError(p, err)
 	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
+	return checkPanelResponse(r, p)
 }

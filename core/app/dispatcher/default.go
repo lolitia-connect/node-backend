@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/perfect-panel/ppanel-node/common/counter"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/common/rate"
 	"github.com/perfect-panel/ppanel-node/limiter"
 
@@ -178,23 +179,23 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 	if user != nil && len(user.Email) > 0 {
 		limit, err = d.LimiterManager.Get(sessionInbound.Tag)
 		if err != nil {
-			errors.LogInfo(ctx, "get limiter ", sessionInbound.Tag, " error: ", err)
+			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).WithError(err).Info("get limiter failed")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
+			return nil, nil, nil, errors.New("get limiter failed").Base(err)
 		}
 		// Speed Limit and Device Limit
 		w, release, reject := limit.Acquire(ctx, user.Email,
 			sessionInbound.Source.Address.IP().String())
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).Info("device admission rejected")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip").Base(ErrAdmissionRejected)
+			return nil, nil, nil, ErrAdmissionRejected
 		}
 		lmloaded, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{links: make(map[*ManagedWriter]buf.Reader)})
 		lm := lmloaded.(*LinkManager)
@@ -351,19 +352,19 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if user != nil && len(user.Email) > 0 {
 		limit, err = d.LimiterManager.Get(sessionInbound.Tag)
 		if err != nil {
-			errors.LogInfo(ctx, "get limiter ", sessionInbound.Tag, " error: ", err)
+			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).WithError(err).Info("get limiter failed")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
-			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
+			return errors.New("get limiter failed").Base(err)
 		}
 		// Speed Limit and Device Limit
 		w, release, reject := limit.Acquire(ctx, user.Email,
 			sessionInbound.Source.Address.IP().String())
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).Info("device admission rejected")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
-			return errors.New("Limited ", user.Email, " by conn or ip").Base(ErrAdmissionRejected)
+			return ErrAdmissionRejected
 		}
 		lmloaded, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{links: make(map[*ManagedWriter]buf.Reader)})
 		lm := lmloaded.(*LinkManager)

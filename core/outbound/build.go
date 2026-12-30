@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -166,7 +167,7 @@ func Build(serverconfig *panel.ServerConfigResponse, hasIPv6 bool) (*BuildResult
 			domains := buildRouteDomains(outbounditem.Rules)
 			customOutbound, err := outbound.Build()
 			if err != nil {
-				return nil, fmt.Errorf("build outbound %q (%s): %w", outbounditem.Name, protocol, err)
+				return nil, logx.RedactError(fmt.Sprintf("build outbound %q (%s)", outbounditem.Name, protocol), err)
 			}
 			if len(domains) > 0 {
 				rule := map[string]interface{}{
@@ -187,11 +188,11 @@ func Build(serverconfig *panel.ServerConfigResponse, hasIPv6 bool) (*BuildResult
 	//build config
 	DNSConfig, err := coreDnsConfig.Build()
 	if err != nil {
-		return nil, err
+		return nil, logx.RedactError("build xray dns configuration", err)
 	}
 	RouterConfig, err := coreRouterConfig.Build()
 	if err != nil {
-		return nil, err
+		return nil, logx.RedactError("build xray routing configuration", err)
 	}
 	return &BuildResult{
 		DNS:       DNSConfig,
@@ -370,7 +371,7 @@ func buildOutboundStreamConfig(item panel.Outbound) (*coreConf.StreamConfig, err
 	if raw := strings.TrimSpace(item.StreamSettings); raw != "" {
 		var stream coreConf.StreamConfig
 		if err := json.Unmarshal([]byte(raw), &stream); err != nil {
-			return nil, fmt.Errorf("invalid outbound stream_settings json: %w", err)
+			return nil, logx.RedactError("decode outbound stream settings", err)
 		}
 		return &stream, nil
 	}

@@ -2,6 +2,7 @@ package logx
 
 import (
 	"io"
+	"net/url"
 	"os"
 	"strings"
 
@@ -59,15 +60,15 @@ func Component(name string) *log.Entry {
 }
 
 func Node(tag string) *log.Entry {
-	return Component("node").WithField(FieldNodeTag, tag)
+	return WithNodeTag(Component("node"), tag)
 }
 
 func Xray(tag string) *log.Entry {
-	return Component("xray").WithField(FieldNodeTag, tag)
+	return WithNodeTag(Component("xray"), tag)
 }
 
 func Mieru(tag string) *log.Entry {
-	return Component("mieru").WithField(FieldNodeTag, tag)
+	return WithNodeTag(Component("mieru"), tag)
 }
 
 func Task(name string) *log.Entry {
@@ -76,9 +77,42 @@ func Task(name string) *log.Entry {
 
 func WithNodeTag(entry *log.Entry, tag string) *log.Entry {
 	if entry == nil {
-		return Node(tag)
+		entry = Component("node")
 	}
-	return entry.WithField(FieldNodeTag, tag)
+	return entry.WithField(FieldNodeTag, SafeNodeTag(tag))
+}
+
+// SafeNodeTag removes credentials and query data from a controller's panel URL without changing its routing tag.
+func SafeNodeTag(tag string) string {
+	end := strings.LastIndex(tag, "]-")
+	if !strings.HasPrefix(tag, "[") || end < 0 {
+		return tag
+	}
+	rawURL := tag[1:end]
+	if !strings.ContainsAny(rawURL, "@?#") {
+		return tag
+	}
+	endpoint, err := url.Parse(rawURL)
+	if err != nil || endpoint.Host == "" {
+		return "[invalid panel url" + tag[end:]
+	}
+	endpoint.User = nil
+	endpoint.RawQuery, endpoint.Fragment, endpoint.RawFragment = "", "", ""
+	endpoint.ForceQuery = false
+	return "[" + endpoint.String() + tag[end:]
+}
+
+type redactedError struct {
+	message string
+	cause   error
+}
+
+func (e redactedError) Error() string { return e.message }
+func (e redactedError) Unwrap() error { return e.cause }
+
+// RedactError preserves error identity without printing a potentially sensitive cause.
+func RedactError(message string, cause error) error {
+	return redactedError{message: message, cause: cause}
 }
 
 func parseLevel(level string) log.Level {

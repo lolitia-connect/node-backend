@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/perfect-panel/ppanel-node/common/logx"
 )
 
 const (
@@ -50,11 +52,11 @@ func readNodeUpdateCommands(source io.Reader, receive func(NodeUpdateCommand) er
 		}
 		var command NodeUpdateCommand
 		if err := json.Unmarshal([]byte(strings.TrimSuffix(data.String(), "\n")), &command); err != nil {
-			return fmt.Errorf("解码 SSE 更新 JSON 失败: %w", err)
+			return logx.RedactError("decode sse update command", err)
 		}
 		data.Reset()
 		if command.Nonce == "" || command.Version == "" {
-			return fmt.Errorf("节点更新命令缺少 nonce 或版本")
+			return fmt.Errorf("node update command missing nonce or version")
 		}
 		return receive(command)
 	}
@@ -72,7 +74,7 @@ func readNodeUpdateCommands(source io.Reader, receive func(NodeUpdateCommand) er
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("读取节点更新 SSE 失败: %w", err)
+		return fmt.Errorf("read node update sse: %w", err)
 	}
 	return io.EOF
 }
@@ -85,20 +87,20 @@ func (c *ServerClient) ReportNodeUpdate(ctx context.Context, report NodeUpdateRe
 		ForceContentType("application/json").
 		Post(nodeUpdateReportPath)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %w", nodeUpdateReportPath, requestError(err))
+		return requestError(nodeUpdateReportPath, err)
 	}
 	if response.StatusCode() == http.StatusConflict {
 		return ErrNodeUpdateCommandChanged
 	}
 	if response.StatusCode() != http.StatusOK {
-		return fmt.Errorf("上报更新结果失败: HTTP %d", response.StatusCode())
+		return fmt.Errorf("%s: http status %d", nodeUpdateReportPath, response.StatusCode())
 	}
 	var envelope responseEnvelope
 	if err := json.Unmarshal(response.Body(), &envelope); err != nil {
-		return fmt.Errorf("解码更新结果失败: %w", err)
+		return logx.RedactError("decode update report response", err)
 	}
 	if envelope.Code == http.StatusConflict || envelope.Msg == "UPDATE_COMMAND_CHANGED" {
 		return ErrNodeUpdateCommandChanged
 	}
-	return checkPanelEnvelope(envelope.Code, "", nodeUpdateReportPath)
+	return checkPanelEnvelope(envelope.Code, nodeUpdateReportPath)
 }

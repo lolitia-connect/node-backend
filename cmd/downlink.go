@@ -81,7 +81,7 @@ func runDownlink(ctx context.Context, client *panel.ServerClient, pending *pendi
 				if stopPolling != nil {
 					stopPolling()
 					stopPolling = nil
-					logx.Component("server").Info("节点下行 SSE 已恢复，已停止 HTTP 回退轮询")
+					logx.Component("server").Info("sse downlink restored")
 				}
 			case "server.alive":
 				if streaming {
@@ -102,7 +102,7 @@ func runDownlink(ctx context.Context, client *panel.ServerClient, pending *pendi
 			_ = deliver(panel.NodeDownlinkEvent{Type: "stream.disconnected"})
 		}
 		if stopPolling == nil {
-			logx.Component("server").WithError(err).Warn("节点下行 SSE 不可用，已回退至 HTTP 轮询")
+			logx.Component("server").WithError(err).Warn("sse downlink fell back to http polling")
 			pollCtx, cancel := context.WithCancel(ctx)
 			stopPolling = cancel
 			workers.Go(func() { pollUpdateCommands(pollCtx, client, submit, pollInterval) })
@@ -118,7 +118,7 @@ func pollUpdateCommands(ctx context.Context, client *panel.ServerClient, submit 
 	for ctx.Err() == nil {
 		command, err := client.GetNodeUpdateCommand(ctx)
 		if err != nil {
-			logx.Component("update").WithError(err).Debug("HTTP 节点更新命令暂不可用")
+			logx.Component("update").WithError(err).Debug("poll node update command failed")
 		} else if command != nil {
 			submit(ctx, *command)
 		}

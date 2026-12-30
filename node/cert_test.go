@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
@@ -182,8 +183,9 @@ func TestApplyDNSEnvironmentRestoresProcessEnvironment(t *testing.T) {
 		t.Fatal("created environment variable remains after restore")
 	}
 
-	if _, err := applyDNSEnvironment("not-an-assignment"); err == nil {
-		t.Fatal("applyDNSEnvironment() accepted an invalid environment line")
+	const malformed = "fixture-credential-without-variable-name"
+	if _, err := applyDNSEnvironment(malformed); err == nil || strings.Contains(err.Error(), malformed) {
+		t.Fatalf("invalid dns environment error = %v, want an error without the input line", err)
 	}
 }
 

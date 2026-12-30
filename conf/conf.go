@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/spf13/viper"
 )
 
@@ -57,10 +58,10 @@ func (p *Conf) LoadFromPath(filePath string) error {
 	v := viper.New()
 	v.SetConfigFile(filePath)
 	if err := v.ReadInConfig(); err != nil {
-		return fmt.Errorf("read config file error: %s", err)
+		return logx.RedactError("read config file", err)
 	}
 	if err := v.Unmarshal(p); err != nil {
-		return fmt.Errorf("unmarshal config error: %s", err)
+		return logx.RedactError("decode config file", err)
 	}
 	return nil
 }

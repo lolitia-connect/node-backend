@@ -3,7 +3,8 @@ package panel
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+
+	"github.com/perfect-panel/ppanel-node/common/logx"
 )
 
 func (c *ServerClient) GetNodeUpdateCommand(ctx context.Context) (*NodeUpdateCommand, error) {
@@ -17,9 +18,9 @@ func (c *ServerClient) GetNodeUpdateCommand(ctx context.Context) (*NodeUpdateCom
 		Data *NodeUpdateCommand `json:"data"`
 	}
 	if err := json.NewDecoder(body).Decode(&envelope); err != nil {
-		return nil, fmt.Errorf("解码节点更新命令失败: %w", err)
+		return nil, logx.RedactError("decode node update command", err)
 	}
-	if err := checkPanelEnvelope(envelope.Code, "", nodeUpdateCommandPath); err != nil {
+	if err := checkPanelEnvelope(envelope.Code, nodeUpdateCommandPath); err != nil {
 		return nil, err
 	}
 	return envelope.Data, nil

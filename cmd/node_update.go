@@ -62,7 +62,7 @@ func runNodeUpdates(ctx context.Context, client *panel.ServerClient, restartRead
 				break
 			}
 			if attempt == 3 {
-				logx.Component("update").WithError(err).Warn("节点更新结果暂未送达，将重试")
+				logx.Component("update").WithField("retry_count", attempt-1).WithError(err).Warn("node update report will be retried")
 			}
 			if !waitNodeUpdateRetry(ctx, nodeUpdateReportRetry) {
 				return
@@ -70,9 +70,9 @@ func runNodeUpdates(ctx context.Context, client *panel.ServerClient, restartRead
 		}
 		if marker != nil {
 			if err := finishPendingNodeUpdate(marker); err != nil {
-				logx.Component("update").WithError(err).Error("清理节点更新备份失败")
+				logx.Component("update").WithError(err).Error("remove node update backup failed")
 			} else if !marker.StartupFailed {
-				logx.Component("update").WithField("version", marker.Version).Info("节点更新已确认")
+				logx.Component("update").WithField("version", marker.Version).Info("node update confirmed")
 			}
 		}
 	}
@@ -88,7 +88,7 @@ func handleNodeUpdateCommand(ctx context.Context, command panel.NodeUpdateComman
 		return nil, nil, true
 	case <-ctx.Done():
 		if rollbackErr := rollbackPendingNodeUpdate(marker); rollbackErr != nil {
-			logx.Component("update").WithError(rollbackErr).Error("恢复被取消的节点更新失败")
+			logx.Component("update").WithError(rollbackErr).Error("roll back canceled node update failed")
 		}
 		return nil, nil, true
 	}
@@ -108,17 +108,17 @@ func waitNodeUpdateRetry(ctx context.Context, delay time.Duration) bool {
 func checkNodeUpdate(ctx context.Context, command panel.NodeUpdateCommand) (*panel.NodeUpdateReport, *pendingNodeUpdate, bool) {
 	executable, err := os.Executable()
 	if err != nil {
-		logx.Component("update").WithError(err).Error("获取节点程序路径失败")
+		logx.Component("update").WithError(err).Error("get node executable path failed")
 		return nil, nil, false
 	}
 	executable, err = filepath.EvalSymlinks(executable)
 	if err != nil {
-		logx.Component("update").WithError(err).Error("解析节点程序路径失败")
+		logx.Component("update").WithError(err).Error("resolve node executable path failed")
 		return nil, nil, false
 	}
 	pending, err := readPendingNodeUpdate(executable)
 	if err != nil {
-		logx.Component("update").WithError(err).Error("读取节点更新状态失败")
+		logx.Component("update").WithError(err).Error("read node update state failed")
 		return nil, nil, false
 	}
 	if pending != nil {
@@ -130,7 +130,7 @@ func checkNodeUpdate(ctx context.Context, command panel.NodeUpdateCommand) (*pan
 		}
 		if pending.Version != version {
 			if err := rollbackPendingNodeUpdate(pending); err != nil {
-				logx.Component("update").WithError(err).Error("恢复版本不匹配的节点更新失败")
+				logx.Component("update").WithError(err).Error("roll back mismatched node update failed")
 				return nil, nil, false
 			}
 			return failedNodeUpdateReport(pending.Nonce, fmt.Errorf("installed version does not match staged version")), nil, false
@@ -142,7 +142,7 @@ func checkNodeUpdate(ctx context.Context, command panel.NodeUpdateCommand) (*pan
 		return nil, nil, false
 	}
 	if command.Nonce == "" {
-		logx.Component("update").Error("收到缺少 nonce 的节点更新事件")
+		logx.Component("update").Error("node update command missing nonce")
 		return nil, nil, false
 	}
 	if command.Version != "latest" {
@@ -212,7 +212,7 @@ func downloadLatestNodeArchive(ctx context.Context) ([]byte, error) {
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("download update archive: %w", err)
+		return nil, logx.RedactError("download update archive failed", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
@@ -343,7 +343,7 @@ func readNodeBinaryVersion(binaryPath string) (string, error) {
 	defer cancel()
 	output, err := exec.CommandContext(ctx, binaryPath, "version").CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("validate staged node binary: %w: %s", err, strings.TrimSpace(string(output)))
+		return "", fmt.Errorf("validate staged node binary: %w", err)
 	}
 	fields := strings.Fields(string(output))
 	for index, field := range fields {

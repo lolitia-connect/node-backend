@@ -37,7 +37,7 @@ func (c *Controller) SetUserListPolling(enabled bool) {
 		Name: "userListMonitor", Interval: interval, Execute: c.userListMonitor, ReloadCh: c.server.ReloadCh,
 	}
 	_ = c.userListMonitorPeriodic.Start(false)
-	logx.Node(c.tag).Info("用户列表监控任务已启动")
+	logx.Node(c.tag).Info("user list polling started")
 }
 
 func (c *MieruController) SetInitialDownlink(users []panel.UserInfo) {
@@ -69,7 +69,7 @@ func (c *MieruController) SetUserListPolling(enabled bool) {
 	}
 	if start {
 		_ = monitor.Start(false)
-		logx.Mieru(c.tag).Info("mieru 用户列表 HTTP 轮询已恢复")
+		logx.Mieru(c.tag).Info("user list polling resumed")
 	} else {
 		monitor.Close()
 		c.apiClient.ResetUserETag()

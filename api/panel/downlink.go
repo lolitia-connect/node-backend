@@ -8,6 +8,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/perfect-panel/ppanel-node/common/logx"
 )
 
 const nodeDownlinkEventsPath = "/v1/server/downlink/events"
@@ -92,7 +94,7 @@ func readNodeDownlinkEvents(source io.Reader, heartbeat func(), receive func(Nod
 		}
 		var event NodeDownlinkEvent
 		if err := json.Unmarshal(data, &event); err != nil {
-			return fmt.Errorf("decode node downlink event: %w", err)
+			return logx.RedactError("decode node downlink event", err)
 		}
 		data = data[:0]
 		if event.Type == "" {
@@ -126,7 +128,7 @@ func readNodeDownlinkEvents(source io.Reader, heartbeat func(), receive func(Nod
 		data = append(data, '\n')
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read node downlink SSE: %w", err)
+		return fmt.Errorf("read node downlink sse: %w", err)
 	}
 	return io.EOF
 }

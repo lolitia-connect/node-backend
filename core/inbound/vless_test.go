@@ -2,11 +2,23 @@ package inbound
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	coreConf "github.com/xtls/xray-core/infra/conf"
 )
+
+func TestBuildInboundErrorOmitsInvalidPrivateKey(t *testing.T) {
+	const key = "invalid-fixture-private-key"
+	_, err := Build(&panel.NodeInfo{Type: "vless", Protocol: &panel.Protocol{
+		Port: 443, Transport: "tcp", Security: "reality", SNI: "example.test",
+		RealityServerPort: 443, RealityShortID: "01", RealityPrivateKey: key,
+	}}, "edge")
+	if err == nil || strings.Contains(err.Error(), key) {
+		t.Fatalf("invalid inbound error = %v, want a failure without the private key", err)
+	}
+}
 
 func TestBuildVlessDecryptionUsesServerFields(t *testing.T) {
 	got, err := buildVlessDecryption(&panel.Protocol{

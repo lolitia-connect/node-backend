@@ -28,12 +28,12 @@ func (p *Conf) Watch(filePath string, reload func()) error {
 				pre = time.Now()
 				go func() {
 					time.Sleep(5 * time.Second)
-					logx.Component("watcher").Info("检测到配置文件变化，已投递重载信号")
+					logx.Component("watcher").Info("config file changed")
 					reload()
 				}()
 			case err := <-watcher.Errors:
 				if err != nil {
-					logx.Component("watcher").WithError(err).Error("配置文件监听失败")
+					logx.Component("watcher").WithError(err).Error("config watcher failed")
 				}
 			}
 		}

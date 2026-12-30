@@ -123,7 +123,7 @@ func (c *Controller) Start() error {
 	if err != nil {
 		return fmt.Errorf("add users error: %s", err)
 	}
-	logx.Xray(c.tag).WithField("user_added", added).Info("已添加新用户")
+	logx.Xray(c.tag).WithField("user_added", added).Info("users added")
 	c.startTasks(c.info)
 	return nil
 }

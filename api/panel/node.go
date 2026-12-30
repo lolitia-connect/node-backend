@@ -2,8 +2,6 @@ package panel
 
 import (
 	"context"
-	"fmt"
-	"path"
 	"strconv"
 	"time"
 
@@ -60,7 +58,7 @@ func (c *NodeClient) ReportNodeStatusContext(ctx context.Context, nodeStatus *No
 	}
 	r, err := request.Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %v", path.Join(c.APIHost+p), err)
+		return requestError(p, err)
 	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
+	return checkPanelResponse(r, p)
 }

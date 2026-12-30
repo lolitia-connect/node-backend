@@ -38,17 +38,17 @@ func certificatePaths(info *panel.NodeInfo) (string, string) {
 func (c *Controller) renewCertTask(_ context.Context) error {
 	l, err := NewLego(c.info)
 	if err != nil {
-		logx.Node(c.tag).WithError(err).Error("创建lego客户端失败")
+		logx.Node(c.tag).WithError(err).Error("create acme client failed")
 		return nil
 	}
 	renewed, err := l.RenewCert()
 	if err != nil {
 		// Return nil so the periodic task remains alive and retries on its next run.
-		logx.Node(c.tag).WithError(err).Error("续期证书失败")
+		logx.Node(c.tag).WithError(err).Error("renew certificate failed")
 		return nil
 	}
 	if renewed {
-		logx.Node(c.tag).Info("证书续期成功，正在投递重载信号")
+		logx.Node(c.tag).Info("certificate renewed")
 		c.enqueueReload()
 	}
 	return nil

@@ -1,14 +1,18 @@
 package panel
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-resty/resty/v2"
+	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/conf"
 )
 
@@ -38,12 +42,19 @@ type ServerClient struct {
 	useJSONConfig    bool
 }
 
-// The query string in http.Client errors contains the server secret.
-func requestError(err error) error {
-	if e, ok := errors.AsType[*url.Error](err); ok {
-		return e.Err
+// Transport errors can contain the full request URL or a redirect URL.
+func requestError(path string, err error) error {
+	detail := "http request failed"
+	if errors.Is(err, context.Canceled) {
+		detail = "request canceled"
+	} else if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		detail = "request timed out"
+	} else if _, ok := errors.AsType[*net.DNSError](err); ok {
+		detail = "dns lookup failed"
+	} else if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		detail = errno.Error()
 	}
-	return err
+	return fmt.Errorf("%s: %w", path, logx.RedactError(detail, err))
 }
 
 func redactRequestURL(_ *resty.Request, err error) {
@@ -70,7 +81,7 @@ func NewNodeClient(c *conf.NodeApiConfig) (*NodeClient, error) {
 	// Check node type
 	c.NodeType = strings.ToLower(c.NodeType)
 	if !IsSupportedProtocol(c.NodeType) {
-		return nil, fmt.Errorf("unsupported Node type: %s", c.NodeType)
+		return nil, fmt.Errorf("unsupported node type: %s", c.NodeType)
 	}
 	// set params
 	client.SetQueryParams(map[string]string{

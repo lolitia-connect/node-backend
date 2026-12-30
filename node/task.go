@@ -31,7 +31,7 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 				Execute:  c.renewCertTask,
 				ReloadCh: c.server.ReloadCh,
 			}
-			logx.Xray(c.tag).Info("证书定期更新任务已启动")
+			logx.Xray(c.tag).Info("certificate renewal task started")
 			// delay to start renewCert
 			_ = c.renewCertPeriodic.Start(true)
 		}
@@ -57,13 +57,13 @@ func usesTLSCertificate(node *panel.NodeInfo) bool {
 func (c *Controller) userListMonitor(ctx context.Context) (err error) {
 	newU, err := c.apiClient.GetUserList(ctx)
 	if err != nil {
-		logx.Xray(c.tag).WithError(err).Error("获取用户列表失败")
+		logx.Xray(c.tag).WithError(err).Error("fetch user list failed")
 		return nil
 	}
 	if !c.localDeviceLimits {
 		newA, err := c.apiClient.GetUserAlive(ctx)
 		if err != nil {
-			logx.Node(c.tag).WithError(err).Error("获取在线列表失败")
+			logx.Node(c.tag).WithError(err).Error("fetch online device list failed")
 		}
 		if newA != nil {
 			c.ApplyAliveSnapshot(newA)
@@ -78,7 +78,7 @@ func (c *Controller) ApplyAliveSnapshot(alive map[int]int) {
 	}
 	c.aliveMap = cloneAliveMap(alive)
 	c.limiter.UpdateAliveList(c.aliveMap)
-	logx.Node(c.tag).WithField("user_count", len(c.aliveMap)).Debug("在线设备列表已更新")
+	logx.Node(c.tag).WithField("user_count", len(c.aliveMap)).Debug("online device list updated")
 }
 
 func (c *Controller) ApplyUserSnapshot(newU []panel.UserInfo) error {
@@ -91,7 +91,7 @@ func (c *Controller) ApplyUserSnapshot(newU []panel.UserInfo) error {
 		// have deleted users
 		if err := c.server.DelUsers(deleted, c.tag, c.info); err != nil {
 			c.apiClient.ResetUserETag()
-			return fmt.Errorf("删除用户失败: %w", err)
+			return fmt.Errorf("remove users: %w", err)
 		}
 	}
 	if len(added) > 0 {
@@ -103,7 +103,7 @@ func (c *Controller) ApplyUserSnapshot(newU []panel.UserInfo) error {
 		})
 		if err != nil {
 			c.apiClient.ResetUserETag()
-			return fmt.Errorf("添加用户失败: %w", err)
+			return fmt.Errorf("add users: %w", err)
 		}
 	}
 	if len(added) > 0 || len(deleted) > 0 {
@@ -115,14 +115,14 @@ func (c *Controller) ApplyUserSnapshot(newU []panel.UserInfo) error {
 		logx.Xray(c.tag).WithFields(map[string]interface{}{
 			"user_deleted": len(deleted),
 			"user_added":   len(added),
-		}).Info("用户列表已更新")
+		}).Info("user list updated")
 	}
 	return nil
 }
 
 func (c *Controller) reportOnline(ctx context.Context) error {
 	if online, err := c.limiter.GetOnlineDevice(); err != nil {
-		logx.Node(c.tag).WithError(err).Error("获取在线设备失败")
+		logx.Node(c.tag).WithError(err).Error("get online devices failed")
 		return err
 	} else {
 		// Match the backend's per-report bound. Each ACK renews only that batch.
@@ -130,7 +130,7 @@ func (c *Controller) reportOnline(ctx context.Context) error {
 			batch := (*online)[start:min(start+10000, len(*online))]
 			sentAt := time.Now()
 			if err := c.apiClient.ReportNodeOnlineUsers(ctx, &batch); err != nil {
-				logx.Node(c.tag).WithError(err).Error("上报在线用户失败")
+				logx.Node(c.tag).WithError(err).Error("report online users failed")
 				return err
 			}
 			c.limiter.OnlineReportAcknowledged(batch, sentAt)
@@ -142,7 +142,7 @@ func (c *Controller) reportOnline(ctx context.Context) error {
 func (c *Controller) reportStatus(ctx context.Context) (err error) {
 	CPU, Mem, Disk, Uptime, err := serverstatus.GetSystemInfo()
 	if err != nil {
-		logx.Xray(c.tag).WithError(err).Error("获取系统信息失败")
+		logx.Xray(c.tag).WithError(err).Error("get system information failed")
 	}
 	err = c.apiClient.ReportNodeStatusContext(ctx,
 		&panel.NodeStatus{
@@ -152,7 +152,7 @@ func (c *Controller) reportStatus(ctx context.Context) (err error) {
 			Uptime: Uptime,
 		})
 	if err != nil {
-		logx.Xray(c.tag).WithError(err).Error("上报节点状态失败")
+		logx.Xray(c.tag).WithError(err).Error("report node status failed")
 	}
 
 	return nil

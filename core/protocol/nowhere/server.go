@@ -82,7 +82,7 @@ func newHandler(ctx context.Context, cfg *Config) (*Handler, error) {
 		h.tag = inbound.Tag
 	}
 	h.portal, err = nw.NewPortal(nw.PortalOptions{Handler: h, Authenticator: h.auth, Registry: registry, Morph: cfg.Morph, ErrorHandler: func(_ context.Context, err error) {
-		logx.Component("nowhere").WithError(err).Debug("Nowhere session ended")
+		logx.WithNodeTag(logx.Component("nowhere"), h.tag).WithError(err).Debug("nowhere session ended")
 	}})
 	if err != nil {
 		cancel()
