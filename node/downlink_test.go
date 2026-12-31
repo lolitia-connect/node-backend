@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/conf"
@@ -60,7 +61,16 @@ func TestFallbackRefetchesHTTPStateThatPredatesSSE(t *testing.T) {
 
 func TestDownlinkSnapshotSeedsAndAppliesUsersWithoutPolling(t *testing.T) {
 	var requests atomic.Int32
-	panelHTTP := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+	status := make(chan string, 2)
+	panelHTTP := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/server/status" {
+			if r.Header.Get("X-Node-Alyra-Ingress") != "1" || r.URL.Query().Get("server_id") != "7" {
+				t.Error("startup status omitted the server or ingress capability")
+			}
+			status <- panel.ProtocolSelector(r.URL.Query().Get("protocol"), r.URL.Query().Get("protocol_id"))
+			fmt.Fprint(writer, `{"code":200}`)
+			return
+		}
 		requests.Add(1)
 		http.Error(writer, "node downlinks must be supplied over SSE", http.StatusInternalServerError)
 	}))
@@ -99,6 +109,14 @@ func TestDownlinkSnapshotSeedsAndAppliesUsersWithoutPolling(t *testing.T) {
 	node.SeedDownlinkSnapshot(snapshot)
 	if err := node.Start(); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case key := <-status:
+		if key != "vless:edge" {
+			t.Fatalf("startup report used wrong listener: %s", key)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unguarded listener waited for the one-hour traffic interval before advertising support")
 	}
 	if count := requests.Load(); count != 0 {
 		t.Fatalf("node polled the backend during SSE snapshot startup: %d requests", count)

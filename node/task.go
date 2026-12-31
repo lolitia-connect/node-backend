@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
@@ -146,23 +147,42 @@ func (c *Controller) reportOnline(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) reportStatus(ctx context.Context) (err error) {
-	CPU, Mem, Disk, Uptime, err := serverstatus.GetSystemInfo()
+func (n *Node) reportStatus(ctx context.Context) error {
+	cpu, mem, disk, uptime, err := serverstatus.GetSystemInfo()
 	if err != nil {
-		logx.Xray(c.tag).WithError(err).Error("get system information failed")
+		logx.Component("node").WithError(err).Warn("get system information failed")
 	}
-	err = c.apiClient.ReportNodeStatusContext(ctx,
-		&panel.NodeStatus{
-			CPU:    CPU,
-			Mem:    Mem,
-			Disk:   Disk,
-			Uptime: Uptime,
+	status := &panel.NodeStatus{CPU: cpu, Mem: mem, Disk: disk, Uptime: uptime}
+	// Sample the machine once, but acknowledge each running listener separately.
+	var reports sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	send := func(client *panel.NodeClient, tag string) {
+		select {
+		case <-ctx.Done():
+			return
+		case slots <- struct{}{}:
+		}
+		reports.Go(func() {
+			defer func() { <-slots }()
+			req, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := client.ReportNodeStatusContext(req, status); err != nil && ctx.Err() == nil {
+				logx.Node(tag).WithError(err).Error("report node status failed")
+			}
 		})
-	if err != nil {
-		logx.Xray(c.tag).WithError(err).Error("report node status failed")
 	}
-
-	return nil
+	for _, c := range n.controllers {
+		if c.started {
+			send(c.apiClient, c.tag)
+		}
+	}
+	for _, c := range n.mieruNodes {
+		if c.running {
+			send(c.apiClient, c.tag)
+		}
+	}
+	reports.Wait()
+	return ctx.Err()
 }
 
 func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo) {

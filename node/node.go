@@ -19,6 +19,7 @@ type Node struct {
 	mieruNodes     []*MieruController
 	traffic        *trafficQueue
 	reportPeriodic *task.Task
+	statusPeriodic *task.Task
 	pushInterval   time.Duration
 }
 
@@ -161,31 +162,22 @@ func (n *Node) Start() error {
 }
 
 func (n *Node) startReporter() {
-	if n.reportPeriodic == nil {
-		n.reportPeriodic = &task.Task{Name: "reportNode", Interval: n.pushInterval, Execute: n.report}
-		ack := false
-		for _, p := range n.protocols() {
-			if p.info.Protocol.AlyraIngress != nil {
-				ack = true
-				break
-			}
-		}
-		if ack {
-			// The first report also confirms any Mieru policy hot update;
-			// its ordinary heartbeat runs on a separate periodic task.
-			for _, c := range n.mieruNodes {
-				if c.info.Protocol.AlyraIngress != nil && c.apiClient.Client != nil {
-					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					_ = c.reportUserTrafficTask(ctx)
-					cancel()
-				}
-			}
-		}
-		_ = n.reportPeriodic.Start(ack)
+	if n.reportPeriodic != nil {
+		return
 	}
+	// A listener must advertise support before its first policy can be enabled.
+	// Renew the three-minute lease independently of traffic uploads.
+	n.statusPeriodic = &task.Task{Name: "reportStatus", Interval: min(n.pushInterval, time.Minute), Execute: n.reportStatus}
+	_ = n.statusPeriodic.Start(true)
+	n.reportPeriodic = &task.Task{Name: "reportNode", Interval: n.pushInterval, Execute: n.report}
+	_ = n.reportPeriodic.Start(false)
 }
 
 func (n *Node) stopReporter() {
+	if n.statusPeriodic != nil {
+		n.statusPeriodic.Close()
+		n.statusPeriodic = nil
+	}
 	if n.reportPeriodic != nil {
 		n.reportPeriodic.Close()
 		n.reportPeriodic = nil
@@ -201,17 +193,7 @@ func (n *Node) report(ctx context.Context) error {
 	for _, controller := range n.mieruNodes {
 		controller.collectTraffic(int64(max(controller.info.TrafficReportThreshold, 0)))
 	}
-	// Traffic ACKs take priority over online/status calls, which may time out.
-	result := n.traffic.report(ctx)
-	for _, c := range n.controllers {
-		if ctx.Err() != nil {
-			return errors.Join(result, ctx.Err())
-		}
-		if c.started {
-			_ = c.reportStatus(ctx)
-		}
-	}
-	return result
+	return n.traffic.report(ctx)
 }
 
 func (n *Node) Stop() error {

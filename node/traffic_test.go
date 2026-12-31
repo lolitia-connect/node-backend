@@ -9,11 +9,51 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/conf"
 )
+
+type heartbeatProbe struct {
+	status, other atomic.Int32
+}
+
+func (p *heartbeatProbe) RoundTrip(req *http.Request) (*http.Response, error) {
+	_ = req.Body.Close()
+	if req.URL.Path == "/v1/server/status" && req.Header.Get("X-Node-Alyra-Ingress") == "1" {
+		p.status.Add(1)
+	} else {
+		p.other.Add(1)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+}
+
+func TestTrafficIntervalDoesNotDelayCapabilityRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, err := panel.NewNodeClient(&conf.NodeApiConfig{APIHost: "http://panel.test", NodeType: "mieru"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe := &heartbeatProbe{}
+		client.Client.SetTransport(probe)
+		n := &Node{pushInterval: time.Hour, traffic: newTrafficQueue(), mieruNodes: []*MieruController{{
+			apiClient: client, info: &panel.NodeInfo{}, running: true,
+		}}}
+		n.traffic.add(client, []panel.UserTraffic{{UID: 7, Upload: 10}})
+		n.startReporter()
+		defer n.stopReporter()
+		synctest.Wait()
+		if got := probe.status.Load(); got != 1 {
+			t.Fatalf("startup heartbeats = %d, want 1", got)
+		}
+		synctest.Sleep(time.Minute)
+		if status, other := probe.status.Load(), probe.other.Load(); status != 2 || other != 0 {
+			t.Fatalf("expected only startup and renewal, got %d heartbeats and %d other requests", status, other)
+		}
+	})
+}
 
 func TestTrafficRetriesAndSurvivesRemovedNode(t *testing.T) {
 	var mu sync.Mutex

@@ -16,7 +16,6 @@ import (
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/common/logx"
-	"github.com/perfect-panel/ppanel-node/common/serverstatus"
 	"github.com/perfect-panel/ppanel-node/common/task"
 	"github.com/perfect-panel/ppanel-node/conf"
 	"github.com/perfect-panel/ppanel-node/core/alyra"
@@ -36,7 +35,6 @@ type MieruController struct {
 	initialDownlinkSnapshot bool
 
 	userListMonitorPeriodic *task.Task
-	userReportPeriodic      *task.Task
 	onlinePeriodic          *task.Task
 
 	pendingTraffic map[int]panel.UserTraffic
@@ -141,8 +139,8 @@ func (c *MieruController) Stop() error {
 		c.mu.Unlock()
 		return nil
 	}
-	monitor, report, online := c.userListMonitorPeriodic, c.userReportPeriodic, c.onlinePeriodic
-	c.userListMonitorPeriodic, c.userReportPeriodic, c.onlinePeriodic = nil, nil, nil
+	monitor, online := c.userListMonitorPeriodic, c.onlinePeriodic
+	c.userListMonitorPeriodic, c.onlinePeriodic = nil, nil
 	c.running = false
 	proxies, hub := c.proxies, c.hub
 	c.proxies, c.hub = nil, nil
@@ -153,9 +151,6 @@ func (c *MieruController) Stop() error {
 	c.mu.Unlock()
 	if monitor != nil {
 		monitor.Close()
-	}
-	if report != nil {
-		report.Close()
 	}
 	if online != nil {
 		online.Close()
@@ -175,20 +170,12 @@ func (c *MieruController) Stop() error {
 	return nil
 }
 
-// startTasks starts periodic tasks for user list monitoring and traffic reporting.
 func (c *MieruController) startTasks() {
 	c.startUserListMonitor()
-	c.userReportPeriodic = &task.Task{
-		Name:     "mieruReportUserTraffic",
-		Interval: time.Duration(c.info.PushInterval) * time.Second,
-		Execute:  c.reportUserTrafficTask,
-	}
 	c.onlinePeriodic = &task.Task{
 		Name: "mieruReportOnline", Interval: time.Duration(min(max(c.info.PushInterval, 1), 60)) * time.Second,
 		Execute: c.reportOnline,
 	}
-	_ = c.userReportPeriodic.Start(false)
-	logx.Mieru(c.tag).Info("user traffic reporting task started")
 	_ = c.onlinePeriodic.Start(false)
 }
 
@@ -259,17 +246,6 @@ func (c *MieruController) applySnapshot(policy *panel.AlyraIngress, users []pane
 		_ = conn.Close()
 	}
 	return err
-}
-
-// reportUserTrafficTask periodically reports user traffic to the panel.
-func (c *MieruController) reportUserTrafficTask(ctx context.Context) error {
-	CPU, Mem, Disk, Uptime, err := serverstatus.GetSystemInfo()
-	if err != nil {
-		return err
-	}
-	return c.apiClient.ReportNodeStatusContext(ctx, &panel.NodeStatus{
-		CPU: CPU, Mem: Mem, Disk: Disk, Uptime: Uptime,
-	})
 }
 
 // Keep the route and credential until ACK, even for already closed sessions.
