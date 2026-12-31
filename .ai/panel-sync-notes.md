@@ -2,6 +2,12 @@
 
 > **当前入口（2026-11-20）**：[台账索引](./sync-diffs/README.md) → [当前定制说明](./sync-diffs/v1.2.0-local-2026-11-20.md) / [完整本地差异索引](./sync-diffs/v1.2.0-local-2026-11-20.files.md) → [开发约束](./prompts/current-customizations.md)。历史同步与全路径对照见 [v1.1.5 → v1.2.0](./sync-diffs/v1.1.5-to-v1.2.0.md)。保留本文件作为旧链接兼容入口；以下 11 月 14 日、10 月 5 日段落是历史证据，不是当前能力清单。
 
+## Alyra 共享监听
+
+- 以 `server_id`、`protocol`、`protocol_id` 标识接收实例。配置、用户、SSE 和状态请求携带 `X-Node-Alyra-Ingress: 1`。反向代理须透传此头和用户列表响应头 `X-Node-Alyra-Revision`，包括空名单。联动字段仅使用 HTTP JSON / JSON SSE，不扩展旧二进制协议；gRPC 仅在 Alyra 内部使用。
+- `alyra_ingress` 描述监听的服务映射、直连开关和策略版本，`alyra_access` 描述每个订阅在同一版本的授权。不能用端口级服务列表替代订阅授权。
+- 未启用校验也需通过 `POST /v1/server/status` 声明能力。面板保留每个实例最近 3 分钟的能力记录；仅在成功应用策略后上报 `alyra_revision` 和 `alyra_services`，由面板核对具体版本和服务到节点的映射。参见[状态客户端](../api/panel/node.go)和[面板确认逻辑](../../backend/internal/logic/alyraack/ack.go)。
+
 ## 运行状态上报（JSON / Protobuf）
 
 `POST /v1/server/status` 保持原有实例选择、鉴权和负载正文（`updated_at` 为 Unix 毫秒）。

@@ -16,7 +16,12 @@ func TestManagementUpdate(t *testing.T) {
 	const binary = "/usr/local/PPanel-node/ppnode"
 	const manager = "/usr/bin/ppnode"
 	const old = "#!/bin/sh\necho 'PPanel-node old'\n"
-	const candidate = "#!/bin/sh\necho 'PPanel-node v2'\n"
+	const candidate = `#!/bin/sh
+case "$0" in
+    */ppnode.installing/ppnode) [ "$GOMAXPROCS" = 1 ] || exit 1 ;;
+esac
+echo 'PPanel-node v2'
+`
 	for _, tc := range []struct {
 		name, distro, restarts string
 		success                bool
@@ -24,6 +29,7 @@ func TestManagementUpdate(t *testing.T) {
 		{"installer-error", "debian", "", false},
 		{"bad-digest", "debian", "", false},
 		{"bad-binary", "debian", "", false},
+		{"thread-limit", "alpine", "", false},
 		{"bad-manager", "debian", "", false},
 		{"swap-error", "debian", "", false},
 		{"restart-error", "debian", "v2 old", false},
@@ -66,6 +72,8 @@ func TestManagementUpdate(t *testing.T) {
 			files := map[string]string{"ppnode": candidate, "geoip.dat": "new IP", "geosite.dat": "new sites", "config.yml": "release template"}
 			if tc.name == "bad-binary" {
 				files["ppnode"] = "#!/bin/sh\nexit 1\n"
+			} else if tc.name == "thread-limit" {
+				files["ppnode"] = "#!/bin/sh\necho 'runtime: failed to create new OS thread (have 5 already; errno=11)' >&2\nexit 2\n"
 			}
 			for name, data := range files {
 				if strings.HasSuffix(name, ".dat") {
@@ -108,6 +116,9 @@ exec /bin/mv "$@"
 			output, err := cmd.CombinedOutput()
 			if (err == nil) != tc.success {
 				t.Fatalf("unexpected exit: %v\n%s", err, output)
+			}
+			if tc.name == "thread-limit" && !bytes.Contains(output, []byte("pids.max")) {
+				t.Fatalf("missing container PID diagnostic: %s", output)
 			}
 			check := func(path, want string) {
 				t.Helper()

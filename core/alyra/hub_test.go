@@ -12,7 +12,7 @@ import (
 	proxyproto "github.com/pires/go-proxyproto"
 )
 
-func envelope(t *testing.T, udp bool, ids ...string) []byte {
+func envelope(t testing.TB, udp bool, ids ...string) []byte {
 	t.Helper()
 	source := netip.MustParseAddrPort("[2001:db8::1]:44000")
 	target := netip.MustParseAddrPort("[2001:db8::2]:443")
@@ -33,6 +33,20 @@ func envelope(t *testing.T, udp bool, ids ...string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func BenchmarkAlyraDatagram(b *testing.B) {
+	wire := append(envelope(b, true, "bench"), make([]byte, 1200)...)
+	peer := netip.MustParseAddrPort("192.0.2.1:4000")
+	routes := map[string]bool{"bench": true}
+	b.ReportAllocs()
+	b.SetBytes(1200)
+	for b.Loop() {
+		id, _, payload, err := readDatagram(wire, peer)
+		if err != nil || !routes[string(id)] || len(payload) != 1200 {
+			b.Fatal("invalid datagram", err)
+		}
+	}
 }
 
 func TestAlyraNodecoreWireVector(t *testing.T) {
@@ -126,6 +140,32 @@ func TestSharedTCPClassifiesBeforeAccept(t *testing.T) {
 
 func isTimeout(err error) bool { e, ok := err.(net.Error); return ok && e.Timeout() }
 
+func TestDatagramHeaderValidation(t *testing.T) {
+	peer := netip.MustParseAddrPort("192.0.2.1:4000")
+	header := envelope(t, true, "valid")
+	for name, mutate := range map[string]func([]byte){
+		"local":         func(b []byte) { b[12] = 0x20 },
+		"unknownFamily": func(b []byte) { b[13] = 0x32 },
+		"badTransport":  func(b []byte) { b[13] = 0x23 },
+		"shortAddress":  func(b []byte) { b[15] = 35 },
+		"unspecified":   func(b []byte) { clear(b[16:32]) },
+		"zeroPort":      func(b []byte) { clear(b[48:50]) },
+		"partialTLV":    func(b []byte) { b[15] = 38 },
+		"truncatedTLV":  func(b []byte) { b[15]-- },
+		"badUTF8":       func(b []byte) { b[len(b)-1] = 0xff },
+	} {
+		wire := bytes.Clone(header)
+		mutate(wire)
+		if _, _, _, err := readDatagram(wire, peer); err == nil {
+			t.Errorf("accepted %s header", name)
+		}
+	}
+	wire := append(envelope(t, true), 'x')
+	if id, src, payload, err := readDatagram(wire, peer); err != nil || len(id) != 0 || src != peer || string(payload) != "x" {
+		t.Fatalf("unidentified datagram trusted a forwarded address or lost bytes: %v, %v", src, err)
+	}
+}
+
 func TestSharedUDPEachDatagramAndReplyRoute(t *testing.T) {
 	h := NewHub()
 	defer h.Close()
@@ -173,6 +213,18 @@ func TestSharedUDPEachDatagramAndReplyRoute(t *testing.T) {
 		n, err := c.Read(buf[:])
 		if n != 1 || err != nil || buf[0] != byte(i) {
 			t.Fatalf("reply %d: %v %v", i, buf[:n], err)
+		}
+	}
+	// Alternate pooled, oversized and short datagrams on the same socket.
+	for _, size := range []int{1200, 4096, 7, 1536} {
+		payload := bytes.Repeat([]byte{byte(size + 1)}, size)
+		if _, err := client[0].Write(append(envelope(t, true, "a"), payload...)); err != nil {
+			t.Fatal(err)
+		}
+		reply := make([]byte, size)
+		n, _, err := listeners[0].ReadFrom(reply)
+		if err != nil || n != size || !bytes.Equal(reply, payload) {
+			t.Fatalf("corrupted %d-byte datagram: %d, %v", size, n, err)
 		}
 	}
 	// A subsequent packet on the same actual socket cannot inherit a previous header.

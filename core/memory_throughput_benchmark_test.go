@@ -10,12 +10,20 @@ import (
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/common"
 	"github.com/perfect-panel/ppanel-node/conf"
+	"github.com/perfect-panel/ppanel-node/core/alyra"
+	inboundbuilder "github.com/perfect-panel/ppanel-node/core/inbound"
+	proxyproto "github.com/pires/go-proxyproto"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 )
 
 func BenchmarkVlessDispatchEcho(b *testing.B) {
+	b.Run("plain", func(b *testing.B) { benchmarkVlessDispatchEcho(b, false) })
+	b.Run("svc_id", func(b *testing.B) { benchmarkVlessDispatchEcho(b, true) })
+}
+
+func benchmarkVlessDispatchEcho(b *testing.B, guarded bool) {
 	common.ConfigureRuntimeMemory()
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -54,10 +62,23 @@ func BenchmarkVlessDispatchEcho(b *testing.B) {
 	info := &panel.NodeInfo{Id: 1, Type: "vless", Protocol: &panel.Protocol{Port: port, Transport: "tcp", Encryption: "none"}}
 	user := panel.UserInfo{Id: 1, Uuid: "00000000-0000-0000-0000-000000000001"}
 	c.LimiterManager.Add("bench", []panel.UserInfo{user}, nil, "vless")
-	if err := c.AddNode("bench", info); err != nil {
+	tag := "bench"
+	if guarded {
+		hub := alyra.NewHub()
+		defer hub.Close()
+		tag = "alyra/bench"
+		config, err := inboundbuilder.Build(info, tag)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := c.AddAlyraRoute(config, tag, hub.Route("bench")); err != nil {
+			b.Fatal(err)
+		}
+		c.LimiterManager.SetRoutes("bench", map[string][]panel.UserInfo{tag: {user}})
+	} else if err := c.AddNode(tag, info); err != nil {
 		b.Fatal(err)
 	}
-	if _, err := c.AddUsers(&AddUsersParams{Tag: "bench", Users: []panel.UserInfo{user}, NodeInfo: info}); err != nil {
+	if _, err := c.AddUsers(&AddUsersParams{Tag: tag, Users: []panel.UserInfo{user}, NodeInfo: info}); err != nil {
 		b.Fatal(err)
 	}
 
@@ -67,7 +88,16 @@ func BenchmarkVlessDispatchEcho(b *testing.B) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	memoryUser, err := buildVlessUser("bench", &user, "").ToMemoryUser()
+	if guarded {
+		h := proxyproto.HeaderProxyFromAddrs(2, conn.LocalAddr(), conn.RemoteAddr())
+		if err := h.SetTLVs([]proxyproto.TLV{{Type: 0xe0, Value: []byte("bench")}}); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := h.WriteTo(conn); err != nil {
+			b.Fatal(err)
+		}
+	}
+	memoryUser, err := buildVlessUser(tag, &user, "").ToMemoryUser()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -89,7 +119,6 @@ func BenchmarkVlessDispatchEcho(b *testing.B) {
 	response := make([]byte, len(payload))
 	b.SetBytes(int64(len(payload)))
 	b.ReportAllocs()
-	b.ReportMetric(float64(common.XrayConnectionBufferSizeKB()), "xray_buf_kb")
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, err := conn.Write(payload); err != nil {
@@ -100,4 +129,5 @@ func BenchmarkVlessDispatchEcho(b *testing.B) {
 		}
 	}
 	b.StopTimer()
+	b.ReportMetric(float64(common.XrayConnectionBufferSizeKB()), "xray_buf_kb")
 }

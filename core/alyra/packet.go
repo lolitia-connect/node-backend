@@ -12,14 +12,34 @@ import (
 )
 
 const (
-	maxFlows       = 65536
-	maxQueuedBytes = 8 << 20
-	flowTTL        = 2 * time.Minute
+	maxFlows        = 65536
+	maxQueuedBytes  = 8 << 20
+	pooledPacketLen = 1536
+	flowTTL         = 2 * time.Minute
 )
 
 type datagram struct {
 	payload []byte
 	src     netip.AddrPort
+}
+
+// Reuse MTU-sized payloads across routes; larger datagrams never enter the pool.
+var packetPool = sync.Pool{New: func() any { return new([pooledPacketLen]byte) }}
+
+func copyPacket(data []byte) []byte {
+	if len(data) > pooledPacketLen {
+		buf := make([]byte, len(data))
+		copy(buf, data)
+		return buf
+	}
+	buf := packetPool.Get().(*[pooledPacketLen]byte)
+	return buf[:copy(buf[:], data)]
+}
+
+func releasePacket(buf []byte) {
+	if cap(buf) == pooledPacketLen {
+		packetPool.Put((*[pooledPacketLen]byte)(buf[:pooledPacketLen]))
+	}
 }
 
 type returnKey struct {
@@ -104,8 +124,20 @@ func (r *Route) ListenUDP(open func() (net.PacketConn, error)) (net.PacketConn, 
 
 func (h *Hub) readUDP(pc net.PacketConn) {
 	buf := make([]byte, 65535)
+	socket, _ := pc.(*net.UDPConn)
 	for {
-		n, addr, err := pc.ReadFrom(buf)
+		var n int
+		var peer netip.AddrPort
+		var err error
+		if socket != nil {
+			n, peer, err = socket.ReadFromUDPAddrPort(buf)
+		} else {
+			var addr net.Addr
+			n, addr, err = pc.ReadFrom(buf)
+			if udp, ok := addr.(*net.UDPAddr); ok {
+				peer = udp.AddrPort()
+			}
+		}
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -117,21 +149,21 @@ func (h *Hub) readUDP(pc net.PacketConn) {
 				continue
 			}
 		}
-		udp, ok := addr.(*net.UDPAddr)
-		if !ok {
+		if !peer.IsValid() {
 			continue
 		}
-		peer := udp.AddrPort()
 		peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
 		id, src, data, err := readDatagram(buf[:n], peer)
 		if err != nil {
 			continue
 		}
 		h.mu.Lock()
-		r := h.routes[id]
-		if r != nil && r.udp != nil && len(r.udp.incoming) < cap(r.udp.incoming) && h.flows.queued+len(data) <= maxQueuedBytes && h.flows.remember(returnKey{r.udp, src}, peer, time.Now()) {
-			h.flows.queued += len(data)
-			r.udp.incoming <- datagram{payload: append([]byte(nil), data...), src: src}
+		r := h.routes[string(id)]
+		if r != nil && r.udp != nil && len(r.udp.incoming) < cap(r.udp.incoming) &&
+			h.flows.queued+max(len(data), pooledPacketLen) <= maxQueuedBytes && h.flows.remember(returnKey{r.udp, src}, peer, time.Now()) {
+			payload := copyPacket(data)
+			h.flows.queued += cap(payload)
+			r.udp.incoming <- datagram{payload: payload, src: src}
 		}
 		h.mu.Unlock()
 	}
@@ -152,7 +184,8 @@ func (c *packetConn) closeLocked() {
 	close(c.incoming)
 	f := &c.route.hub.flows
 	for d := range c.incoming {
-		f.queued -= len(d.payload)
+		f.queued -= cap(d.payload)
+		releasePacket(d.payload)
 	}
 	for key, e := range f.bySource {
 		if key.conn == c {
@@ -193,12 +226,15 @@ func (c *packetConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 			}
 			h := c.route.hub
 			h.mu.Lock()
-			h.flows.queued -= len(pkt.payload)
+			h.flows.queued -= cap(pkt.payload)
 			h.mu.Unlock()
 			if len(pkt.payload) > len(buf) {
+				releasePacket(pkt.payload)
 				continue
 			}
-			return copy(buf, pkt.payload), net.UDPAddrFromAddrPort(pkt.src), nil
+			n := copy(buf, pkt.payload)
+			releasePacket(pkt.payload)
+			return n, net.UDPAddrFromAddrPort(pkt.src), nil
 		}
 	}
 }
@@ -234,6 +270,9 @@ func (c *packetConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
 	h.flows.activity.MoveToBack(e)
 	peer := v.peer
 	h.mu.Unlock()
+	if socket, ok := h.packet.(*net.UDPConn); ok {
+		return socket.WriteToUDPAddrPort(buf, peer)
+	}
 	return h.packet.WriteTo(buf, net.UDPAddrFromAddrPort(peer))
 }
 

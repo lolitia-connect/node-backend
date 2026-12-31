@@ -302,7 +302,7 @@ download() {
 }
 
 prepare_release() {
-    local tag=$1 path=latest/download url expected actual output file
+    local tag=$1 path=latest/download url expected actual file
     if [[ -n $tag ]]; then
         [[ $tag =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || return 1
         path="download/$tag"
@@ -327,8 +327,16 @@ prepare_release() {
         fi
     done
     chmod 755 "$stage/ppnode" || return 1
-    output=$(timeout 15 "$stage/ppnode" version) || return 1
-    last_version=$(awk '$1 == "PPanel-node" {print $2; exit}' <<< "$output")
+    # 旧服务可能仍在运行。版本检查只用一个 Go 调度器，不额外启动命令替换子进程。
+    if ! GOMAXPROCS=1 timeout 15 "$stage/ppnode" version >"$stage/version" 2>"$stage/version.err"; then
+        if grep -q 'failed to create new OS thread' "$stage/version.err"; then
+            echo '版本检查无法创建线程。请检查容器的 pids.current、pids.max 和 ulimit -u；旧服务仍在运行时也会占用线程配额。' >&2
+        else
+            cat "$stage/version.err" >&2
+        fi
+        return 1
+    fi
+    last_version=$(awk '$1 == "PPanel-node" {print $2; exit}' "$stage/version")
     [[ -n $last_version && ( -z $tag || $last_version == "$tag" ) ]] || return 1
 
     cp "$stage/geoip.dat" "$stage/geosite.dat" "$data_stage/" || return 1
@@ -373,7 +381,7 @@ finish_install() {
     rm -rf -- "$stage" "$data_stage" "$manager_stage"
 }
 
-install_ppnode() (
+install_ppnode() {
     local stage="$node_dir/ppnode.installing" data_stage='' manager_stage='' last_version file
     local upgrading=false running=false committed=false restart_attempted=false
     local -a sources=() targets=()
@@ -527,7 +535,9 @@ EOF
             echo "${green}已跳过自动生成配置。如需后续生成，可执行: ppnode generate${plain}"
         fi
     fi
-)
+    # 在局部变量仍有效时执行 EXIT 清理，不再为整个安装流程保留一个子进程。
+    exit $?
+}
 
 parse_args "$@"
 if [[ ! -f $node_dir/ppnode ]]; then

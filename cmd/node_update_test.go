@@ -36,7 +36,8 @@ func TestStageNodeUpdateKeepsPreviousBinaryUntilCommit(t *testing.T) {
 	if err := os.WriteFile(executable, oldBinary, 0755); err != nil {
 		t.Fatal(err)
 	}
-	archive := nodeUpdateArchive(t, []byte("#!/bin/sh\nprintf 'PPanel-node v2.4.1 (test)\\n'\n"))
+	t.Setenv("GOMAXPROCS", "8")
+	archive := nodeUpdateArchive(t, []byte("#!/bin/sh\n[ \"$GOMAXPROCS\" = 1 ] || exit 1\nprintf 'PPanel-node v2.4.1 (test)\\n'\n"))
 
 	marker, status, err := stageNodeUpdate(archive, executable, "nonce-123", "v2.4.0")
 	if err != nil {
@@ -131,7 +132,7 @@ func TestStageNodeUpdateRejectsInvalidArchiveWithoutReplacingBinary(t *testing.T
 	if err := os.WriteFile(executable, oldBinary, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := stageNodeUpdate([]byte("not a zip"), executable, "nonce-123", "v2.4.0"); err == nil {
+	if _, _, err := stageNodeUpdate(bytes.NewBufferString("not a zip"), executable, "nonce-123", "v2.4.0"); err == nil {
 		t.Fatal("expected invalid archive to fail")
 	}
 	installed, err := os.ReadFile(executable)
@@ -146,9 +147,12 @@ func TestStageNodeUpdateRejectsInvalidArchiveWithoutReplacingBinary(t *testing.T
 	if err != nil || !bytes.Equal(installed, oldBinary) {
 		t.Fatalf("invalid candidate changed executable to %q, %v", installed, err)
 	}
+	if files, err := os.ReadDir(directory); err != nil || len(files) != 1 {
+		t.Fatalf("failed update left temporary files: %v, %v", files, err)
+	}
 }
 
-func nodeUpdateArchive(t *testing.T, binary []byte) []byte {
+func nodeUpdateArchive(t *testing.T, binary []byte) *bytes.Buffer {
 	t.Helper()
 	var buffer bytes.Buffer
 	writer := zip.NewWriter(&buffer)
@@ -164,5 +168,5 @@ func nodeUpdateArchive(t *testing.T, binary []byte) []byte {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return buffer.Bytes()
+	return &buffer
 }

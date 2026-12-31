@@ -58,9 +58,54 @@ func TestMemoryLimitFromNestedCgroups(t *testing.T) {
 
 	processCgroup := []byte("0::/tenant/containers/node\n")
 	mountInfo := []byte("29 23 0:26 /tenant " + mountPoint + " rw - cgroup2 cgroup rw\n")
-	limit, ok := memoryLimitFromCgroups(processCgroup, mountInfo)
-	if !ok || limit != 128<<20 {
+	paths := pathsFromCgroups(processCgroup, mountInfo)
+	limit, ok := readCgroupMemoryLimit(paths.memoryFiles)
+	if !ok || limit != 128<<20 || !paths.singleProcessor() {
 		t.Fatalf("nested cgroup limit = %d, %t; want 128 MiB", limit, ok)
+	}
+}
+
+func TestStartupParallelismUsesEffectiveCgroupLimits(t *testing.T) {
+	root := t.TempDir()
+	leaf := filepath.Join(root, "node")
+	if err := os.Mkdir(leaf, 0755); err != nil {
+		t.Fatal(err)
+	}
+	paths := pathsFromCgroups([]byte("0::/tenant/node\n"), []byte("29 23 0:26 /tenant "+root+" rw - cgroup2 cgroup rw\n"))
+	write := func(dir, name, value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(leaf, "memory.max", "max")
+	write(leaf, "cpu.max", "400000 100000")
+	write(leaf, "pids.max", "128")
+	write(leaf, "pids.current", "4")
+	for _, tc := range []struct {
+		name, memory, cpu, pids, used string
+		wantSingle                    bool
+	}{
+		{"tiny", "134217728", "max 100000", "max", "2", true},
+		{"fractional cpu", "201326592", "15000 100000", "max", "2", true},
+		{"one cpu", "268435456", "50000 50000", "max", "2", true},
+		{"multiple cpus", "268435456", "200000 100000", "64", "4", false},
+		{"small PID quota", "268435456", "max 100000", "32", "4", true},
+		{"busy parent", "268435456", "max 100000", "128", "112", true},
+		{"independent PID budgets", "268435456", "max 100000", "512", "120", false},
+		{"unavailable", "268435456", "invalid", "max", "1000", false},
+		{"larger node", "536870912", "15000 100000", "16", "14", false},
+		{"unknown memory", "max", "15000 100000", "16", "14", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(root, "memory.max", tc.memory)
+			write(root, "cpu.max", tc.cpu)
+			write(root, "pids.max", tc.pids)
+			write(root, "pids.current", tc.used)
+			if got := paths.singleProcessor(); got != tc.wantSingle {
+				t.Fatalf("single processor = %t, want %t", got, tc.wantSingle)
+			}
+		})
 	}
 }
 
@@ -75,8 +120,41 @@ func TestMemoryLimitFromV1Cgroup(t *testing.T) {
 	}
 	processCgroup := []byte("2:cpu,memory:/tenant/worker\n")
 	mountInfo := []byte("29 23 0:26 /tenant " + mountPoint + " rw - cgroup cgroup rw,memory\n")
-	limit, ok := memoryLimitFromCgroups(processCgroup, mountInfo)
+	limit, ok := readCgroupMemoryLimit(pathsFromCgroups(processCgroup, mountInfo).memoryFiles)
 	if !ok || limit != 64<<20 {
 		t.Fatalf("cgroup v1 limit = %d, %t; want 64 MiB", limit, ok)
+	}
+}
+
+func TestStartupParallelismWithSeparateV1Controllers(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, value string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("memory/memory.limit_in_bytes", "268435456")
+	write("cpu/group/cpu.cfs_quota_us", "25000")
+	write("cpu/group/cpu.cfs_period_us", "100000")
+	process := []byte("2:cpu,cpuacct:/group/worker\n3:memory:/\n4:pids:/node\n")
+	mounts := []byte("29 23 0:26 / " + root + "/cpu rw - cgroup cgroup rw,cpu,cpuacct\n" +
+		"30 23 0:27 / " + root + "/memory rw - cgroup cgroup rw,memory\n" +
+		"31 23 0:28 / " + root + "/pids rw - cgroup cgroup rw,pids\n")
+	paths := pathsFromCgroups(process, mounts)
+	if !paths.singleProcessor() {
+		t.Fatal("ignored parent CPU quota")
+	}
+	write("cpu/group/cpu.cfs_quota_us", "-1")
+	if paths.singleProcessor() {
+		t.Fatal("treated an unlimited CPU quota as one CPU")
+	}
+	write("pids/node/pids.max", "20")
+	if !paths.singleProcessor() {
+		t.Fatal("ignored separate PID controller")
 	}
 }

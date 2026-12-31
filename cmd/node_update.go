@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -148,10 +147,11 @@ func checkNodeUpdate(ctx context.Context, command panel.NodeUpdateCommand) (*pan
 	if command.Version != "latest" {
 		return failedNodeUpdateReport(command.Nonce, fmt.Errorf("unsupported update command")), nil, false
 	}
-	archive, err := downloadLatestNodeArchive(ctx)
+	archive, err := openLatestNodeArchive(ctx)
 	if err != nil {
 		return failedNodeUpdateReport(command.Nonce, err), nil, false
 	}
+	defer archive.Close()
 	pending, status, err := stageNodeUpdate(archive, executable, command.Nonce, version)
 	if errors.Is(err, errInstallInProgress) {
 		return nil, nil, false
@@ -190,7 +190,7 @@ func nodeReleaseAssetURL(goos, goarch string) (string, error) {
 	return "https://github.com/lolitia-connect/node-backend/releases/latest/download/ppanel-node-linux-" + assetArch + ".zip", nil
 }
 
-func downloadLatestNodeArchive(ctx context.Context) ([]byte, error) {
+func openLatestNodeArchive(ctx context.Context) (io.ReadCloser, error) {
 	url, err := nodeReleaseAssetURL(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return nil, err
@@ -214,22 +214,30 @@ func downloadLatestNodeArchive(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, logx.RedactError("download update archive failed", err)
 	}
-	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		_ = response.Body.Close()
 		return nil, fmt.Errorf("download update archive: HTTP %d", response.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxNodeUpdateArchive+1))
-	if err != nil {
-		return nil, fmt.Errorf("read update archive: %w", err)
-	}
-	if len(data) > maxNodeUpdateArchive {
-		return nil, fmt.Errorf("update archive exceeds %d bytes", maxNodeUpdateArchive)
-	}
-	return data, nil
+	return response.Body, nil
 }
 
-func stageNodeUpdate(archive []byte, executable, nonce, currentVersion string) (*pendingNodeUpdate, string, error) {
-	reader, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+func stageNodeUpdate(archive io.Reader, executable, nonce, currentVersion string) (*pendingNodeUpdate, string, error) {
+	// ZIP needs random access. Spool beside the executable, not on a possibly memory-backed /tmp.
+	directory := filepath.Dir(executable)
+	spool, err := os.CreateTemp(directory, ".ppnode-archive-*")
+	if err != nil {
+		return nil, "", err
+	}
+	defer os.Remove(spool.Name())
+	defer spool.Close()
+	size, err := io.Copy(spool, io.LimitReader(archive, maxNodeUpdateArchive+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("read update archive: %w", err)
+	}
+	if size > maxNodeUpdateArchive {
+		return nil, "", fmt.Errorf("update archive exceeds %d bytes", maxNodeUpdateArchive)
+	}
+	reader, err := zip.NewReader(spool, size)
 	if err != nil {
 		return nil, "", fmt.Errorf("open update archive: %w", err)
 	}
@@ -250,7 +258,6 @@ func stageNodeUpdate(archive []byte, executable, nonce, currentVersion string) (
 		return nil, "", fmt.Errorf("update archive does not contain ppnode")
 	}
 
-	directory := filepath.Dir(executable)
 	staged, err := os.CreateTemp(directory, ".ppnode-update-*")
 	if err != nil {
 		return nil, "", err
@@ -341,7 +348,9 @@ func stageNodeUpdate(archive []byte, executable, nonce, currentVersion string) (
 func readNodeBinaryVersion(binaryPath string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, binaryPath, "version").CombinedOutput()
+	probe := exec.CommandContext(ctx, binaryPath, "version")
+	probe.Env = append(os.Environ(), "GOMAXPROCS=1")
+	output, err := probe.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("validate staged node binary: %w", err)
 	}

@@ -18,6 +18,13 @@
 - `IsSupportedProtocol` 决定可运行的协议；unsupported 配置被跳过，不能为支持新协议只增加字符串。SS `none/plain` 已被固定 Xray 拒绝；SSR/socks/http/naive 不会因 panel 接受而自动成为 node 能力。
 - Shadowsocks legacy `obfs/obfs_host/obfs_path` 和 Mieru `transport/multiplex` 仍是活动字段；新增字段时检查 panel 的 `SanitizeProtocolsForNodeDistribution` 是否会清掉它。
 
+## Alyra 共享监听与服务 ID 校验
+
+- 面板按逻辑节点绑定开启，默认关闭，不更换订阅 UUID。升级时先确认 ppnode 和 Alyra 控制面、入口、主备中继及出口兼容；回滚前关闭联动并等待两端同步。参见[面板联动契约](../panel-sync-notes.md#alyra-共享监听)。
+- 每个已启动的 Xray / Mieru 协议实例在启动或切换后立即上报能力，不依赖已有策略或流量。状态心跳独立于流量上报，间隔最多 60 秒；不要把能力上报当成策略生效。
+- PROXY v2 在 TCP 握手前解析一次，UDP（含 QUIC）逐报文解析；`svc_id` 使用私有 TLV `0xE0`。按订阅校验服务，不能只按监听端口放行。未知或重复 ID、非法头直接拒绝；无 ID 时只能进入订阅有权使用的未校验线路，不信任头内地址。全关时绕过解析。
+- `svc_id` 不是密码。需要信任原始 IP 时从部署侧限制落地端口来源；设备准入和在线上报使用已校验连接的原始 IP，回包仍发给实际转发对端。TCP 恢复原生 I/O 前不能预读应用数据；UDP 归还池化缓冲区前必须完成拷贝。
+
 ## 数据面、生命周期与上报
 
 - Xray controller 与 Mieru controller 是两条数据面。Mieru 保留 UUID 作为用户名/密码、空 UUID 过滤、TCP/UDP、multiplex、会话级计数、空用户恢复和撤销关闭会话。刷新时按 UUID 与用户 ID 判断身份变化，限速或设备额度字段变化时保留现有会话。
@@ -37,7 +44,11 @@
 - Xray replacement 固定 `wyx2685/xray-core` 的 `e087e74a1bf2`，Mieru v3.41.0；同步依赖时核对 TLS/REALITY/SS2022/TUIC/UDP 行为，不只解决编译错误。默认 MPTCP 禁用不是无法被部署配置覆盖的保证。
 - TUIC 本地传输修复、REALITY `minClientVer=0.0.0`、Freedom 的目的地址限制、Nowhere 的 UDP 数据面边界见历史台账及模块说明；不能把内核不支持的出站写成可用中继。
 
-## 自适应内存策略
+## 自适应资源策略
+
+- 不要按 Alpine 发行版固定并行度。Xray 在包初始化时就会触发 GC，需在此之前按 cgroup v1/v2 的可见层级判断。显式 `GOMAXPROCS` 优先；内存上限 ≤128 MiB 时默认设为 1，128–256 MiB（不含 128）仅在 CPU 配额 ≤1 核、PID 上限 ≤32 或同一层剩余 PID ≤16 时设为 1。内存上限更大或未知时保留 Go 默认值。
+- 更新时旧服务可能还在运行，只对临时 `version` 检查指定 `GOMAXPROCS=1`，不要改写服务配置或跳过校验、回滚。面板更新的 ZIP 流式写入程序所在文件系统，需为解压和回滚留出空间。
+- `newosproc` / `errno=11` 表示系统拒绝创建线程，不等于 SHA-256 失败或 OOM。先检查 `ppnode status`、`ulimit -u` 和实际层级的 `pids.current`、`pids.max`、`pids.events`。旧版受限实例可临时用 `GOMAXPROCS=1 ppnode update`，必要时仅在该机 OpenRC 的 `/etc/conf.d/PPanel-node` 设置 `export GOMAXPROCS=1`。原服务停机时更新后需 `ppnode start`；并行度不等于线程数硬上限，配额不足时须释放进程或调整宿主机限制。
 
 - Linux cgroup 上限不高于 256 MiB 时，启动设置 `GOMEMLIMIT` 为上限的 75%、将默认 `GOGC` 调到 50，并将 Xray 单连接缓冲区从 64 KiB 降到 16 KiB；128 MiB LXC 的 Go 软目标是 96 MiB。上限更高或没有 cgroup 限制时，保留 Go 默认 GC 策略和 64 KiB 缓冲区，避免固定限制造成高内存机器吞吐回退。
 - `GOMEMLIMIT` / `GOGC` 环境变量分别覆盖自动设置。`GOMEMLIMIT` 是 Go 运行时软目标而非 RSS 硬限制；协议组合、并发连接与流量仍决定实际占用。验证低内存行为时要让测试进程继承 96 MiB / GOGC 50；仅给 `go test` 主命令设该变量也会限制 vet/编译器，可能导致工具被 OOM 杀死。

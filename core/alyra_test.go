@@ -179,6 +179,34 @@ func TestAlyraSubscriptionCannotSwitchToAnotherBoundService(t *testing.T) {
 	check("l4s-other", other, true)
 }
 
+func TestAlyraPlainRouteKeepsRawHandshake(t *testing.T) {
+	for _, name := range []string{"vless", "vmess", "trojan", "shadowsocks"} {
+		t.Run(name, func(t *testing.T) {
+			hub := alyra.NewHub()
+			t.Cleanup(func() { _ = hub.Close() })
+			_, port, _, _, pin := protocolServerOn(t, hub.Route(""), name)
+			dest, err := xnet.ParseDestination("tcp:" + nowhereEcho(t, "tcp"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := xray.Dial(t.Context(), protocolClient(t, name, port, pin), dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			payload := bytes.Repeat([]byte("raw"), 1024)
+			if _, err = conn.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			reply := make([]byte, len(payload))
+			if _, err := io.ReadFull(conn, reply); err != nil || !bytes.Equal(payload, reply) {
+				t.Fatalf("plain route echo failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestAlyraRouteRelaysAndReportsOriginalAddress(t *testing.T) {
 	for _, test := range []string{"vless", "vless/ws", "vless/httpupgrade", "vless/grpc", "vless/xhttp", "vless/splithttp", "vmess", "trojan", "anytls", "shadowsocks", "shadowsocks/udp", "tuic", "tuic/salamander", "hysteria2"} {
 		t.Run(test, func(t *testing.T) {

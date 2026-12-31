@@ -423,7 +423,7 @@ show_enable_status() {
 
 show_PPanel-node_version() {
     echo -n "PPanel-node 版本："
-    /usr/local/PPanel-node/ppnode version
+    GOMAXPROCS=1 /usr/local/PPanel-node/ppnode version
     echo ""
     if [[ $# == 0 ]]; then
         before_show_menu
