@@ -5,6 +5,7 @@ import (
 	xray "github.com/xtls/xray-core/core"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/core/alyra"
 	inboundbuilder "github.com/perfect-panel/ppanel-node/core/inbound"
 )
 
@@ -30,4 +31,8 @@ func (v *XrayCore) DelNode(tag string) error {
 
 func (v *XrayCore) AddNodeConfig(config *xray.InboundHandlerConfig) error {
 	return v.addInbound(config)
+}
+
+func (v *XrayCore) AddAlyraRoute(config *xray.InboundHandlerConfig, tag string, route *alyra.Route) error {
+	return v.addInbound(&alyra.Inbound{Config: config, Tag: tag, Route: route})
 }

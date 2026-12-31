@@ -36,6 +36,9 @@ func (c *ServerClient) openDownlink(ctx context.Context, path string, stream boo
 	client := *c.Client.GetClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	req.Header.Set("Cache-Control", "no-cache")
+	if path == nodeDownlinkEventsPath {
+		req.Header.Set("X-Node-Alyra-Ingress", "1")
+	}
 	req.Header.Set("Accept", "application/json")
 	if stream {
 		client.Timeout = 0

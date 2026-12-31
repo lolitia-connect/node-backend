@@ -108,7 +108,20 @@ func (q *trafficQueue) restore(unacked map[trafficDestination]*trafficBatch) {
 }
 
 func (c *Controller) collectTraffic(threshold int) []panel.UserTraffic {
-	traffic, _ := c.server.GetUserTrafficSlice(c.tag, threshold)
+	if c.ingress != nil {
+		c.ingress.mu.Lock()
+		defer c.ingress.mu.Unlock()
+		var traffic []panel.UserTraffic
+		for _, route := range c.ingress.routes {
+			traffic = append(traffic, c.collectRouteTraffic(route.tag, threshold)...)
+		}
+		return traffic
+	}
+	return c.collectRouteTraffic(c.tag, threshold)
+}
+
+func (c *Controller) collectRouteTraffic(tag string, threshold int) []panel.UserTraffic {
+	traffic, _ := c.server.GetUserTrafficSlice(tag, threshold)
 	c.traffic.add(c.apiClient, traffic)
 	return traffic
 }

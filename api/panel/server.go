@@ -71,6 +71,8 @@ type Outbound struct {
 }
 
 type Protocol struct {
+	AlyraIngress *AlyraIngress `json:"alyra_ingress,omitempty"`
+
 	ID                      string   `json:"id"`
 	Name                    string   `json:"name"`
 	Type                    string   `json:"type"`
@@ -136,6 +138,7 @@ func GetServerConfig(ctx context.Context, c *ServerClient) (*ServerConfigRespons
 	path := fmt.Sprintf("/v2/server/%d", c.ServerId)
 	request := client.R().
 		SetContext(ctx).
+		SetHeader("X-Node-Alyra-Ingress", "1").
 		SetHeader("If-None-Match", c.ServerConfigEtag)
 	if c.useJSONConfig {
 		request.SetHeader("Accept", "application/json")
@@ -148,6 +151,12 @@ func GetServerConfig(ctx context.Context, c *ServerClient) (*ServerConfigRespons
 		return nil, requestError(path, err)
 	}
 
+	// An ingress policy cannot be represented by the legacy binary schema.
+	if r.StatusCode() == 406 && !c.useJSONConfig {
+		c.useJSONConfig = true
+		c.ResetConfigCache()
+		return GetServerConfig(ctx, c)
+	}
 	if err := checkHTTPResponse(r, path); err != nil {
 		return nil, err
 	}
@@ -164,6 +173,9 @@ func GetServerConfig(ctx context.Context, c *ServerClient) (*ServerConfigRespons
 	body := r.Body()
 	resp := &ServerConfigResponse{}
 	if isProtobufResponse(r) {
+		if c.useJSONConfig {
+			return nil, fmt.Errorf("expected JSON node configuration")
+		}
 		message := &serverv1.QueryServerProtocolConfigResponse{}
 		if err := proto.Unmarshal(body, message); err != nil {
 			return nil, logx.RedactError("decode protobuf server configuration", err)

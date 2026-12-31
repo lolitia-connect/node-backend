@@ -80,6 +80,9 @@ func (s *ServerDownlinkSnapshot) validate() error {
 		if s.Users[key] == nil || !hasAlive {
 			return fmt.Errorf("incomplete protocol downlink snapshot")
 		}
+		if err := p.AlyraIngress.ValidateUsers(s.Users[key]); err != nil {
+			return err
+		}
 	}
 	return nil
 }

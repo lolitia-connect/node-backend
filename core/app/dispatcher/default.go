@@ -153,6 +153,38 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
+func sourceIP(in *session.Inbound) string {
+	// Multiplexed requests can carry their own source. Prefer the address
+	// supplied to the transport by the authenticated route's listener.
+	if strings.HasPrefix(in.Tag, limiter.RoutePrefix) && in.Conn != nil {
+		switch addr := in.Conn.RemoteAddr().(type) {
+		case *net.TCPAddr:
+			return addr.IP.String()
+		case *net.UDPAddr:
+			return addr.IP.String()
+		}
+	}
+	return in.Source.Address.IP().String()
+}
+
+func (d *DefaultDispatcher) registerWriter(in *session.Inbound, writer buf.Writer, reader buf.Reader, release func()) *ManagedWriter {
+	w := &ManagedWriter{writer: writer, release: release}
+	register := func() {
+		manager, _ := d.LinkManagers.LoadOrStore(in.User.Email, &LinkManager{links: make(map[*ManagedWriter]buf.Reader)})
+		w.manager = manager.(*LinkManager)
+		if reader != nil {
+			w.manager.AddLink(w, reader)
+		}
+	}
+	if !strings.HasPrefix(in.Tag, limiter.RoutePrefix) {
+		register()
+	} else if !d.LimiterManager.RegisterRouteLink(in.Tag, in.User.Email, register) {
+		release()
+		return nil
+	}
+	return w
+}
+
 func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*transport.Link, *transport.Link, *limiter.Limiter, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
@@ -174,37 +206,38 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 		user = sessionInbound.User
 	}
 
+	closeLinks := func() {
+		common.Close(outboundLink.Writer)
+		common.Close(inboundLink.Writer)
+		common.Interrupt(outboundLink.Reader)
+		common.Interrupt(inboundLink.Reader)
+	}
 	var limit *limiter.Limiter
 	var err error
+	if sessionInbound != nil && strings.HasPrefix(sessionInbound.Tag, limiter.RoutePrefix) && (user == nil || user.Email == "") {
+		closeLinks()
+		return nil, nil, nil, ErrAdmissionRejected
+	}
 	if user != nil && len(user.Email) > 0 {
-		limit, err = d.LimiterManager.Get(sessionInbound.Tag)
+		var identity string
+		limit, identity, err = d.LimiterManager.Resolve(sessionInbound.Tag, user.Email)
 		if err != nil {
 			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).WithError(err).Info("get limiter failed")
-			common.Close(outboundLink.Writer)
-			common.Close(inboundLink.Writer)
-			common.Interrupt(outboundLink.Reader)
-			common.Interrupt(inboundLink.Reader)
+			closeLinks()
 			return nil, nil, nil, errors.New("get limiter failed").Base(err)
 		}
 		// Speed Limit and Device Limit
-		w, release, reject := limit.Acquire(ctx, user.Email,
-			sessionInbound.Source.Address.IP().String())
+		w, release, reject := limit.Acquire(ctx, identity, sourceIP(sessionInbound))
 		if reject {
 			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).Info("device admission rejected")
-			common.Close(outboundLink.Writer)
-			common.Close(inboundLink.Writer)
-			common.Interrupt(outboundLink.Reader)
-			common.Interrupt(inboundLink.Reader)
+			closeLinks()
 			return nil, nil, nil, ErrAdmissionRejected
 		}
-		lmloaded, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{links: make(map[*ManagedWriter]buf.Reader)})
-		lm := lmloaded.(*LinkManager)
-		managedWriter := &ManagedWriter{
-			writer:  uplinkWriter,
-			manager: lm,
-			release: release,
+		managedWriter := d.registerWriter(sessionInbound, uplinkWriter, outboundLink.Reader, release)
+		if managedWriter == nil {
+			closeLinks()
+			return nil, nil, nil, ErrAdmissionRejected
 		}
-		lm.AddLink(managedWriter, outboundLink.Reader)
 		inboundLink.Writer = managedWriter
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
@@ -349,8 +382,14 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 
 	var limit *limiter.Limiter
 	var err error
+	if sessionInbound != nil && strings.HasPrefix(sessionInbound.Tag, limiter.RoutePrefix) && (user == nil || user.Email == "") {
+		common.Close(outbound.Writer)
+		common.Interrupt(outbound.Reader)
+		return ErrAdmissionRejected
+	}
 	if user != nil && len(user.Email) > 0 {
-		limit, err = d.LimiterManager.Get(sessionInbound.Tag)
+		var identity string
+		limit, identity, err = d.LimiterManager.Resolve(sessionInbound.Tag, user.Email)
 		if err != nil {
 			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).WithError(err).Info("get limiter failed")
 			common.Close(outbound.Writer)
@@ -358,20 +397,25 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return errors.New("get limiter failed").Base(err)
 		}
 		// Speed Limit and Device Limit
-		w, release, reject := limit.Acquire(ctx, user.Email,
-			sessionInbound.Source.Address.IP().String())
+		w, release, reject := limit.Acquire(ctx, identity, sourceIP(sessionInbound))
 		if reject {
 			logx.WithNodeTag(logx.Component("dispatcher"), sessionInbound.Tag).Info("device admission rejected")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
 			return ErrAdmissionRejected
 		}
-		lmloaded, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{links: make(map[*ManagedWriter]buf.Reader)})
-		lm := lmloaded.(*LinkManager)
-		managedWriter := &ManagedWriter{
-			writer:  outbound.Writer,
-			manager: lm,
-			release: release,
+		var tracked buf.Reader
+		if strings.HasPrefix(sessionInbound.Tag, limiter.RoutePrefix) {
+			tracked = outbound.Reader
+		}
+		managedWriter := d.registerWriter(sessionInbound, outbound.Writer, tracked, release)
+		if managedWriter == nil {
+			common.Close(outbound.Writer)
+			common.Interrupt(outbound.Reader)
+			return ErrAdmissionRejected
+		}
+		if tracked != nil {
+			defer managedWriter.manager.RemoveWriter(managedWriter)
 		}
 		outbound.Writer = managedWriter
 		if w != nil {

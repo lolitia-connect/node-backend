@@ -19,7 +19,7 @@ func (v *XrayCore) removeInbound(tag string) error {
 	return nil
 }
 
-func (v *XrayCore) addInbound(config *core.InboundHandlerConfig) error {
+func (v *XrayCore) addInbound(config any) error {
 	rawHandler, err := core.CreateObject(v.Server, config)
 	if err != nil {
 		return logx.RedactError("create xray inbound handler", err)

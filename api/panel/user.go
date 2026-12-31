@@ -18,10 +18,11 @@ type OnlineUser struct {
 }
 
 type UserInfo struct {
-	Id          int    `json:"id"`
-	Uuid        string `json:"uuid"`
-	SpeedLimit  int    `json:"speed_limit"`
-	DeviceLimit int    `json:"device_limit"`
+	AlyraAccess *AlyraAccess `json:"alyra_access,omitempty"`
+	Id          int          `json:"id"`
+	Uuid        string       `json:"uuid"`
+	SpeedLimit  int          `json:"speed_limit"`
+	DeviceLimit int          `json:"device_limit"`
 }
 
 type UserListBody struct {
@@ -41,13 +42,19 @@ func (c *NodeClient) ResetUserETag() {
 }
 
 func (c *NodeClient) GetUserList(ctx context.Context) ([]UserInfo, error) {
-	if c.UseProtobuf {
+	revision := c.InitialAlyraRevision
+	if applied := c.appliedIngress.Load(); applied != nil {
+		revision = applied.Revision
+	}
+	if c.UseProtobuf && revision == "" {
 		return c.getUserListProtobuf(ctx)
 	}
 	const p = "/v1/server/user"
 	r, err := c.Client.R().
 		SetContext(ctx).
 		SetHeader("If-None-Match", c.userEtag).
+		SetHeader("X-Node-Alyra-Ingress", "1").
+		SetHeader("Accept", "application/json").
 		ForceContentType("application/json").
 		SetDoNotParseResponse(true).
 		Get(p)
@@ -65,6 +72,10 @@ func (c *NodeClient) GetUserList(ctx context.Context) ([]UserInfo, error) {
 
 	if err := checkHTTPResponse(r, p); err != nil {
 		return nil, err
+	}
+	if r.Header().Get("X-Node-Alyra-Revision") != revision {
+		c.ResetUserETag()
+		return nil, fmt.Errorf("alyra: user list does not match the listener revision")
 	}
 	users, err := decodeUserList(r.RawResponse.Body)
 	if err != nil {

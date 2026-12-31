@@ -33,6 +33,9 @@ func validateProtocol(protocol panel.Protocol) error {
 	if !protocol.Enable {
 		return nil
 	}
+	if err := protocol.AlyraIngress.ValidateUsers(nil); err != nil {
+		return err
+	}
 	if strings.TrimSpace(protocol.Type) == "" {
 		return fmt.Errorf("type is required")
 	}

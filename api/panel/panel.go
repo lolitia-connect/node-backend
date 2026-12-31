@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +30,9 @@ type NodeClient struct {
 	UseProtobuf bool
 	userEtag    string
 	UserList    *UserListBody
+
+	InitialAlyraRevision string
+	appliedIngress       atomic.Pointer[AlyraIngress]
 }
 
 type ServerClient struct {

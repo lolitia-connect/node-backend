@@ -36,6 +36,7 @@ type Controller struct {
 	started                 bool
 	certificateReload       atomic.Bool
 	inboundConfig           *xray.InboundHandlerConfig
+	ingress                 *alyraRuntime
 }
 
 func NewController(core *vCore.XrayCore, api *panel.NodeClient, info *panel.NodeInfo) *Controller {
@@ -82,6 +83,9 @@ func (c *Controller) Prepare() error {
 			return fmt.Errorf("failed to get user alive list: %s", err)
 		}
 	}
+	if err = c.info.Protocol.AlyraIngress.ValidateUsers(c.userList); err != nil {
+		return err
+	}
 	if usesTLSCertificate(c.info) && !selfCertificate {
 		err = c.requestCert()
 		if err != nil {
@@ -103,8 +107,11 @@ func (c *Controller) Start() error {
 	if err := c.Prepare(); err != nil {
 		return err
 	}
-	if err := c.server.AddNodeConfig(c.inboundConfig); err != nil {
-		return err
+	policy := c.info.Protocol.AlyraIngress
+	if policy == nil {
+		if err := c.server.AddNodeConfig(c.inboundConfig); err != nil {
+			return err
+		}
 	}
 	c.started = true
 	if c.limiter == nil {
@@ -114,6 +121,14 @@ func (c *Controller) Start() error {
 		}
 	} else {
 		c.server.LimiterManager.Set(c.tag, c.limiter)
+	}
+	if policy != nil {
+		c.ingress = newAlyraRuntime()
+		if err := c.ApplyAlyraSnapshot(policy, c.userList); err != nil {
+			return errors.Join(err, c.Stop())
+		}
+		c.startTasks(c.info)
+		return nil
 	}
 	added, err := c.server.AddUsers(&vCore.AddUsersParams{
 		Tag:      c.tag,
@@ -148,6 +163,12 @@ func (c *Controller) Stop() error {
 	}
 	if !c.started {
 		return nil
+	}
+	if c.ingress != nil {
+		err := c.stopAlyra()
+		c.started = false
+		c.server.LimiterManager.Delete(c.tag)
+		return err
 	}
 	if err := c.server.DelNode(c.tag); err != nil {
 		c.startTasks(c.info)

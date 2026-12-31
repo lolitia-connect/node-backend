@@ -4,20 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
 	apicommon "github.com/enfein/mieru/v3/apis/common"
 	"github.com/enfein/mieru/v3/apis/trafficpattern"
-	"github.com/enfein/mieru/v3/pkg/appctl/appctlcommon"
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
-	"github.com/enfein/mieru/v3/pkg/common"
-	"github.com/enfein/mieru/v3/pkg/protocol"
-	"github.com/enfein/mieru/v3/pkg/socks5"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
@@ -25,18 +19,19 @@ import (
 	"github.com/perfect-panel/ppanel-node/common/serverstatus"
 	"github.com/perfect-panel/ppanel-node/common/task"
 	"github.com/perfect-panel/ppanel-node/conf"
+	"github.com/perfect-panel/ppanel-node/core/alyra"
 )
 
 // MieruController manages a mieru proxy node, parallel to XrayController.
 type MieruController struct {
-	mux                     *protocol.Mux
-	socks5Srv               *socks5.Server
+	policy                  *panel.AlyraIngress
+	hub                     *alyra.Hub
+	proxies                 map[string]*mieruProxy
 	tag                     string
 	info                    *panel.NodeInfo
 	config                  *conf.Conf
 	apiClient               *panel.NodeClient
 	userList                []panel.UserInfo
-	userIDs                 map[string]int
 	initialUserList         []panel.UserInfo
 	initialDownlinkSnapshot bool
 
@@ -45,10 +40,10 @@ type MieruController struct {
 	onlinePeriodic          *task.Task
 
 	pendingTraffic map[int]panel.UserTraffic
-	pendingOnline  map[panel.OnlineUser]uint64
+	pendingOnline  map[mieruOnline]uint64
 	onlineSequence uint64
 	connections    map[*mieruConn]struct{}
-	serveDone      chan struct{}
+	serving        sync.WaitGroup
 	traffic        *trafficQueue
 	prepared       bool
 
@@ -59,17 +54,22 @@ type MieruController struct {
 // NewMieruController creates a new mieru controller.
 func NewMieruController(config *conf.Conf, apiClient *panel.NodeClient, info *panel.NodeInfo) *MieruController {
 	protocolID := info.Type
-	if info.Protocol != nil && info.Protocol.ID != "" {
-		protocolID = info.Protocol.ID
+	var policy *panel.AlyraIngress
+	if info.Protocol != nil {
+		policy = info.Protocol.AlyraIngress
+		if info.Protocol.ID != "" {
+			protocolID = info.Protocol.ID
+		}
 	}
 	tag := fmt.Sprintf("[%s]-%s(%s):%d", apiClient.APIHost, info.Type, protocolID, info.Id)
 	return &MieruController{
+		policy:         policy,
 		tag:            tag,
 		info:           info,
 		config:         config,
 		apiClient:      apiClient,
 		pendingTraffic: make(map[int]panel.UserTraffic),
-		pendingOnline:  make(map[panel.OnlineUser]uint64),
+		pendingOnline:  make(map[mieruOnline]uint64),
 		connections:    make(map[*mieruConn]struct{}),
 		traffic:        newTrafficQueue(),
 	}
@@ -90,7 +90,10 @@ func (c *MieruController) Prepare() error {
 		}
 		c.userList = users
 	}
-	c.updateUserIDs(buildMieruUserIDs(c.userList))
+	if err := c.policy.ValidateUsers(c.userList); err != nil {
+		c.apiClient.ResetUserETag()
+		return err
+	}
 	c.prepared = true
 	return nil
 }
@@ -107,79 +110,23 @@ func (c *MieruController) Start() error {
 		return fmt.Errorf("mieru node %s is already running", logx.SafeNodeTag(c.tag))
 	}
 
-	mieruUsers := buildMieruUsers(c.userList)
-	if len(mieruUsers) > 0 {
-		if err := c.startProxy(mieruUsers); err != nil {
-			return err
+	if c.policy != nil {
+		c.hub = alyra.NewHub()
+	}
+	if _, err := c.syncProxiesLocked(c.policy, c.userList); err != nil {
+		if c.hub != nil {
+			_ = c.hub.Close()
+			c.hub = nil
 		}
+		return err
 	}
 	c.running = true
+	c.apiClient.SetAppliedIngress(c.policy)
 	c.startTasks()
 	logx.Mieru(c.tag).WithFields(map[string]any{
 		"port":       c.info.Protocol.Port,
 		"user_count": len(c.userList),
 	}).Info("mieru node started")
-	return nil
-}
-
-func (c *MieruController) startProxy(mieruUsers map[string]*appctlpb.User) error {
-	// Determine transport protocol
-	transportTCP := true
-	if strings.EqualFold(c.info.Protocol.Transport, "udp") {
-		transportTCP = false
-	}
-
-	// Create port binding
-	port := int32(c.info.Protocol.Port)
-	protoEnum := appctlpb.TransportProtocol_TCP
-	if !transportTCP {
-		protoEnum = appctlpb.TransportProtocol_UDP
-	}
-	portBinding := &appctlpb.PortBinding{
-		Port:     &port,
-		Protocol: &protoEnum,
-	}
-
-	// Create underlay properties
-	mtu := common.DefaultMTU
-	endpoints, err := appctlcommon.AddrPortToUnderlayProperties("", []*appctlpb.PortBinding{portBinding}, mtu)
-	if err != nil {
-		return fmt.Errorf("mieru %s: create endpoints error: %w", logx.SafeNodeTag(c.tag), err)
-	}
-
-	// Create mieru mux (server mode), apply multiplex/traffic pattern from panel config
-	mux := protocol.NewMux(false).
-		SetServerUsers(mieruUsers).
-		SetEndpoints(endpoints)
-	if tp := buildTrafficPattern(c.info.Protocol.Multiplex); tp != nil {
-		mux.SetTrafficPattern(tp)
-	}
-
-	// Create socks5 server with client-side auth
-	socks5Config := &socks5.Config{
-		AuthOpts: socks5.Auth{
-			ClientSideAuthentication: true,
-		},
-		HandshakeTimeout: 10 * time.Second,
-		Users:            mieruUsers,
-	}
-	socks5Srv, err := socks5.New(socks5Config)
-	if err != nil {
-		return fmt.Errorf("mieru %s: create socks5 server error: %w", logx.SafeNodeTag(c.tag), err)
-	}
-
-	// Start the mux
-	if err := mux.Start(); err != nil {
-		_ = mux.Close()
-		_ = socks5Srv.Close()
-		return fmt.Errorf("mieru %s: start mux error: %w", logx.SafeNodeTag(c.tag), err)
-	}
-
-	c.mux = mux
-	c.socks5Srv = socks5Srv
-	c.serveDone = make(chan struct{})
-
-	go c.serve(mux, socks5Srv, c.serveDone)
 	return nil
 }
 
@@ -197,7 +144,8 @@ func (c *MieruController) Stop() error {
 	monitor, report, online := c.userListMonitorPeriodic, c.userReportPeriodic, c.onlinePeriodic
 	c.userListMonitorPeriodic, c.userReportPeriodic, c.onlinePeriodic = nil, nil, nil
 	c.running = false
-	mux, server, done := c.mux, c.socks5Srv, c.serveDone
+	proxies, hub := c.proxies, c.hub
+	c.proxies, c.hub = nil, nil
 	connections := make([]*mieruConn, 0, len(c.connections))
 	for connection := range c.connections {
 		connections = append(connections, connection)
@@ -215,20 +163,13 @@ func (c *MieruController) Stop() error {
 	for _, connection := range connections {
 		_ = connection.Close()
 	}
-	if server != nil {
-		_ = server.Close()
+	for _, proxy := range proxies {
+		proxy.close()
 	}
-	if mux != nil {
-		if err := mux.Close(); err != nil {
-			logx.Mieru(c.tag).WithError(err).Warn("close mieru mux failed")
-		}
+	if hub != nil {
+		_ = hub.Close()
 	}
-	if done != nil {
-		<-done
-	}
-	c.mu.Lock()
-	c.mux, c.socks5Srv, c.serveDone = nil, nil, nil
-	c.mu.Unlock()
+	c.serving.Wait()
 	c.collectTraffic(0)
 	logx.Mieru(c.tag).Info("mieru node stopped")
 	return nil
@@ -269,50 +210,55 @@ func (c *MieruController) userListMonitor(ctx context.Context) error {
 		logx.Mieru(c.tag).WithError(err).Error("fetch user list failed")
 		return nil
 	}
-	return c.ApplyUserSnapshot(newU)
-}
-
-func (c *MieruController) ApplyUserSnapshot(newU []panel.UserInfo) error {
-	if newU == nil {
-		return nil
-	}
-	userIDs := buildMieruUserIDs(newU)
-	c.mu.Lock()
-	if !c.running {
-		c.mu.Unlock()
-		return nil
-	}
-	var revoked []*mieruConn
-	if !maps.Equal(c.userIDs, userIDs) {
-		c.collectTrafficLocked(0)
-		mieruUsers := buildMieruUsers(newU)
-		if c.mux != nil {
-			c.mux.SetServerUsers(mieruUsers)
-		} else if len(mieruUsers) > 0 {
-			if err := c.startProxy(mieruUsers); err != nil {
-				c.apiClient.ResetUserETag()
-				c.mu.Unlock()
-				return err
-			}
-		}
-		c.updateUserIDs(userIDs)
-		for connection := range c.connections {
-			name := connection.UserName()
-			oldID, known := connection.users[name]
-			currentID, current := userIDs[name]
-			if known && (!current || currentID != oldID) {
-				revoked = append(revoked, connection)
-			}
-		}
-
-		logx.Mieru(c.tag).WithField("user_count", len(userIDs)).Info("authentication users updated")
-	}
-	c.userList = newU
-	c.mu.Unlock()
-	for _, connection := range revoked {
-		_ = connection.Close()
+	if err := c.ApplyUserSnapshot(newU); err != nil {
+		c.apiClient.ResetUserETag()
+		return err
 	}
 	return nil
+}
+
+func (c *MieruController) ApplyUserSnapshot(users []panel.UserInfo) error {
+	if users == nil { // HTTP 304, not an empty user list.
+		return nil
+	}
+	return c.applySnapshot(nil, users)
+}
+
+// ApplyAlyraSnapshot updates an already guarded listener without replacing its sockets.
+func (c *MieruController) ApplyAlyraSnapshot(policy *panel.AlyraIngress, users []panel.UserInfo) error {
+	if policy == nil {
+		return errors.New("mieru: missing Alyra ingress policy")
+	}
+	return c.applySnapshot(policy, users)
+}
+
+func (c *MieruController) applySnapshot(policy *panel.AlyraIngress, users []panel.UserInfo) error {
+	c.mu.Lock()
+	if policy == nil {
+		if !c.running {
+			c.mu.Unlock()
+			return nil
+		}
+		policy = c.policy
+	} else if c.hub == nil {
+		c.mu.Unlock()
+		return errors.New("mieru: changing Alyra listener mode requires a reload")
+	}
+	if err := policy.ValidateUsers(users); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	revoked, err := c.syncProxiesLocked(policy, users)
+	if err == nil {
+		c.policy = policy
+		c.userList = users
+		c.apiClient.SetAppliedIngress(policy)
+	}
+	c.mu.Unlock()
+	for _, conn := range revoked {
+		_ = conn.Close()
+	}
+	return err
 }
 
 // reportUserTrafficTask periodically reports user traffic to the panel.
@@ -326,15 +272,24 @@ func (c *MieruController) reportUserTrafficTask(ctx context.Context) error {
 	})
 }
 
+// Keep the route and credential until ACK, even for already closed sessions.
+// The panel receives only the deduplicated UID/IP pairs.
+type mieruOnline struct {
+	panel.OnlineUser
+	mieruBinding
+	username string
+}
+
 func (c *MieruController) reportOnline(ctx context.Context) error {
 	c.mu.Lock()
-	users := make(map[panel.OnlineUser]uint64, len(c.pendingOnline))
-	for user, sequence := range c.pendingOnline {
-		users[user] = sequence
+	sequence := c.onlineSequence
+	users := make(map[panel.OnlineUser]struct{}, len(c.pendingOnline))
+	for user := range c.pendingOnline {
+		users[user.OnlineUser] = struct{}{}
 	}
 	for connection := range c.connections {
-		if c.running && connection.online.UID != 0 && c.userIDs[connection.UserName()] == connection.online.UID {
-			users[connection.online] = c.pendingOnline[connection.online]
+		if connection.online.UID != 0 && connection.authorizedLocked() {
+			users[connection.online] = struct{}{}
 		}
 	}
 	c.mu.Unlock()
@@ -342,20 +297,24 @@ func (c *MieruController) reportOnline(ctx context.Context) error {
 	for user := range users {
 		online = append(online, user)
 	}
+	var err error
 	for start := 0; start < len(online); start += 10000 {
 		batch := online[start:min(start+10000, len(online))]
-		if err := c.apiClient.ReportNodeOnlineUsers(ctx, &batch); err != nil {
-			return err
+		if err = c.apiClient.ReportNodeOnlineUsers(ctx, &batch); err != nil {
+			break
 		}
-		c.mu.Lock()
 		for _, reported := range batch {
-			if c.pendingOnline[reported] == users[reported] {
-				delete(c.pendingOnline, reported)
-			}
+			delete(users, reported)
 		}
-		c.mu.Unlock()
 	}
-	return nil
+	c.mu.Lock()
+	for user, seq := range c.pendingOnline {
+		if _, unreported := users[user.OnlineUser]; !unreported && seq <= sequence {
+			delete(c.pendingOnline, user)
+		}
+	}
+	c.mu.Unlock()
+	return err
 }
 
 func (c *MieruController) collectTraffic(threshold int64) {
@@ -394,40 +353,10 @@ func buildMieruUsers(userList []panel.UserInfo) map[string]*appctlpb.User {
 	return mieruUsers
 }
 
-func (c *MieruController) serve(mux *protocol.Mux, server *socks5.Server, done chan struct{}) {
-	var handlers sync.WaitGroup
-	defer close(done)
-	defer handlers.Wait()
-	for {
-		connection, err := mux.Accept()
-		if err != nil {
-			return
-		}
-		c.mu.Lock()
-		if !c.running {
-			c.mu.Unlock()
-			_ = connection.Close()
-			return
-		}
-		counted := &mieruConn{Conn: connection, controller: c, users: c.userIDs}
-		c.connections[counted] = struct{}{}
-		c.mu.Unlock()
-		handlers.Add(1)
-		go func() {
-			defer handlers.Done()
-			defer func() {
-				c.mu.Lock()
-				delete(c.connections, counted)
-				c.mu.Unlock()
-			}()
-			_ = server.ServeConn(counted)
-		}()
-	}
-}
-
 type mieruConn struct {
 	net.Conn
 	controller *MieruController
+	proxy      *mieruProxy
 	users      map[string]int
 	online     panel.OnlineUser
 }
@@ -442,17 +371,21 @@ func buildMieruUserIDs(users []panel.UserInfo) map[string]int {
 	return identities
 }
 
-func (c *MieruController) updateUserIDs(identities map[string]int) {
-	validIDs := make(map[int]struct{}, len(identities))
-	for _, id := range identities {
-		validIDs[id] = struct{}{}
-	}
-	c.userIDs = identities
+func (c *MieruController) revokeLocked() []*mieruConn {
 	for user := range c.pendingOnline {
-		if _, valid := validIDs[user.UID]; !valid {
+		proxy := c.proxies[user.serviceID]
+		if proxy == nil || proxy.nodeID != user.nodeID || proxy.users[user.username] != user.UID {
 			delete(c.pendingOnline, user)
 		}
 	}
+	var revoked []*mieruConn
+	for connection := range c.connections {
+		if connection.UserName() != "" && !connection.authorizedLocked() {
+			connection.users = nil
+			revoked = append(revoked, connection)
+		}
+	}
+	return revoked
 }
 
 func (connection *mieruConn) UserName() string {
@@ -462,45 +395,55 @@ func (connection *mieruConn) UserName() string {
 	return ""
 }
 
+func (connection *mieruConn) authorizedLocked() bool {
+	name := connection.UserName()
+	accepted, known := connection.users[name]
+	current, allowed := connection.proxy.users[name]
+	return connection.controller.running && known && allowed && accepted == current
+}
+
+var errMieruUnauthorized = errors.New("mieru user is no longer authorized")
+
 func (connection *mieruConn) Read(buffer []byte) (int, error) {
 	count, err := connection.Conn.Read(buffer)
-	if count > 0 {
-		userName := connection.UserName()
-		userID, known := connection.users[userName]
-		controller := connection.controller
-		controller.mu.Lock()
-		currentID, current := controller.userIDs[userName]
-		allowed := controller.running && known && current && currentID == userID
-		controller.mu.Unlock()
-		if !allowed {
-			_ = connection.Close()
-			return 0, errors.New("mieru user is no longer authorized")
-		}
+	if count > 0 && !connection.record(int64(count), 0) {
+		_ = connection.Close()
+		return 0, errMieruUnauthorized
 	}
-	connection.record(int64(count), 0)
 	return count, err
 }
 
 func (connection *mieruConn) Write(buffer []byte) (int, error) {
+	connection.controller.mu.Lock()
+	allowed := connection.authorizedLocked()
+	connection.controller.mu.Unlock()
+	if !allowed {
+		_ = connection.Close()
+		return 0, errMieruUnauthorized
+	}
 	count, err := connection.Conn.Write(buffer)
-	connection.record(0, int64(count))
+	if count > 0 {
+		connection.record(0, int64(count))
+	}
 	return count, err
 }
 
-func (connection *mieruConn) record(upload, download int64) {
-	userID, ok := connection.users[connection.UserName()]
-	if !ok || upload+download == 0 {
-		return
-	}
+func (connection *mieruConn) record(upload, download int64) bool {
 	controller := connection.controller
 	controller.mu.Lock()
 	defer controller.mu.Unlock()
-	if connection.online.UID == 0 && controller.running && controller.userIDs[connection.UserName()] == userID {
+	if !connection.authorizedLocked() {
+		return false
+	}
+	name := connection.UserName()
+	userID := connection.users[name]
+	if connection.online.UID == 0 {
 		if host, _, err := net.SplitHostPort(connection.RemoteAddr().String()); err == nil {
 			if address, err := netip.ParseAddr(host); err == nil {
 				connection.online = panel.OnlineUser{UID: userID, IP: address.Unmap().String()}
 				controller.onlineSequence++
-				controller.pendingOnline[connection.online] = controller.onlineSequence
+				key := mieruOnline{connection.online, connection.proxy.mieruBinding, name}
+				controller.pendingOnline[key] = controller.onlineSequence
 			}
 		}
 	}
@@ -509,6 +452,7 @@ func (connection *mieruConn) record(upload, download int64) {
 	traffic.Upload += upload
 	traffic.Download += download
 	controller.pendingTraffic[userID] = traffic
+	return true
 }
 
 // buildTrafficPattern converts the panel "multiplex" field to a mieru TrafficPattern config.

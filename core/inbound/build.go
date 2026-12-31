@@ -21,6 +21,13 @@ import (
 
 // Build builds Inbound config for different protocol.
 func Build(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerConfig, error) {
+	if nodeInfo.Protocol != nil && nodeInfo.Protocol.AlyraIngress != nil {
+		// The shared listener has already consumed the header before Xray reads.
+		info, protocol := *nodeInfo, *nodeInfo.Protocol
+		protocol.AcceptProxyProtocol = false
+		info.Protocol = &protocol
+		nodeInfo = &info
+	}
 	if nodeInfo.Type == "nowhere" {
 		return nowhere.Build(nodeInfo, tag)
 	}

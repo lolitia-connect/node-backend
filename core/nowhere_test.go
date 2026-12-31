@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	nw "github.com/perfect-panel/nowhere"
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/conf"
+	"github.com/perfect-panel/ppanel-node/core/alyra"
 	adapter "github.com/perfect-panel/ppanel-node/core/protocol/nowhere"
 	"github.com/sagernet/quic-go"
 	M "github.com/sagernet/sing/common/metadata"
@@ -35,6 +37,11 @@ const nowhereTestKey = "0123456789abcdef0123456789abcdef"
 const nowhereTestTag = "nowhere-test"
 
 func newNowhereTestCore(t *testing.T, morph bool) (*XrayCore, *adapter.Handler, *tls.Config, *panel.NodeInfo, panel.UserInfo, string) {
+	t.Helper()
+	return newNowhereTestCoreOn(t, morph, nil)
+}
+
+func newNowhereTestCoreOn(t *testing.T, morph bool, route *alyra.Route) (*XrayCore, *adapter.Handler, *tls.Config, *panel.NodeInfo, panel.UserInfo, string) {
 	t.Helper()
 	cert := protocolCertificate(t)
 	dir := t.TempDir()
@@ -66,13 +73,22 @@ func newNowhereTestCore(t *testing.T, morph bool) (*XrayCore, *adapter.Handler, 
 	config := &xray.InboundHandlerConfig{Tag: nowhereTestTag,
 		ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{Listen: xnet.NewIPOrDomain(xnet.LocalHostIP)}),
 		ProxySettings:    serial.ToTypedMessage(&adapter.Config{Listen: "127.0.0.1:0", Network: adapter.NetworkMixed, CertificateFile: certificateFile, KeyFile: keyFile, Morph: morph, Alpn: adapter.ALPN})}
-	if err := c.AddNodeConfig(config); err != nil {
-		t.Fatal(err)
+	tag := nowhereTestTag
+	if route == nil {
+		if err := c.AddNodeConfig(config); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		tag = "alyra/nowhere"
+		if err := c.AddAlyraRoute(config, tag, route); err != nil {
+			t.Fatal(err)
+		}
+		c.LimiterManager.SetRoutes(nowhereTestTag, map[string][]panel.UserInfo{tag: {user}})
 	}
-	if n, err := c.AddUsers(&AddUsersParams{Tag: nowhereTestTag, NodeInfo: info, Users: []panel.UserInfo{user}}); err != nil || n != 1 {
+	if n, err := c.AddUsers(&AddUsersParams{Tag: tag, NodeInfo: info, Users: []panel.UserInfo{user}}); err != nil || n != 1 {
 		t.Fatalf("add users: %d %v", n, err)
 	}
-	h, err := c.ihm.GetHandler(t.Context(), nowhereTestTag)
+	h, err := c.ihm.GetHandler(t.Context(), tag)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +182,57 @@ func dialNowhereTLS(t *testing.T, h *adapter.Handler, config *tls.Config) *tls.C
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	writeNowhereAuth(t, conn, conn.ConnectionState(), nw.AuthTransportTLSTCP)
 	return conn
+}
+
+func TestAlyraNowhereCarriers(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			hub := alyra.NewHub()
+			t.Cleanup(func() { _ = hub.Close() })
+			c, h, config, _, _, _ := newNowhereTestCoreOn(t, false, hub.Route("l4s-test"))
+			_, rawPort, _ := net.SplitHostPort(h.Addr(network).String())
+			port, err := strconv.Atoi(rawPort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			address := fmt.Sprintf("127.0.0.1:%d", proxyTestEgress(t, port, network == "udp"))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var stream io.ReadWriter
+			if network == "tcp" {
+				conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", address, config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				writeNowhereAuth(t, conn, conn.ConnectionState(), nw.AuthTransportTLSTCP)
+				stream = conn
+			} else {
+				conn, err := quic.DialAddr(ctx, address, config, &quic.Config{EnableDatagrams: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.CloseWithError(0, "")
+				s, err := conn.OpenStreamSync(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = s.SetDeadline(time.Now().Add(5 * time.Second))
+				writeNowhereAuth(t, s, conn.ConnectionState().TLS, nw.AuthTransportQUIC)
+				stream = s
+			}
+			writeNowhereTarget(t, stream, nw.FlowKindTCP, nowhereEcho(t, "tcp"))
+			if code, err := nw.ReadSetupResult(stream); err != nil || code != nw.SetupReady {
+				t.Fatalf("setup: %d %v", code, err)
+			}
+			limit, _ := c.LimiterManager.Get(nowhereTestTag)
+			devices, _ := limit.GetOnlineDevice()
+			if len(*devices) != 1 || (*devices)[0].IP != "192.0.2.87" {
+				t.Fatalf("Nowhere source: %v", devices)
+			}
+		})
+	}
 }
 
 func TestNowhereTLSRelaysTCPAndUDPAndBillsUser(t *testing.T) {

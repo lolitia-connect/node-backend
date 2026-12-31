@@ -47,7 +47,11 @@ func (p protocolInstance) needsReplacement(next protocolInstance) bool {
 	if c, ok := p.service.(*Controller); ok && c.certificateReload.Load() {
 		return true
 	}
-	return !reflect.DeepEqual(runtimeProtocol(*p.info.Protocol), runtimeProtocol(*next.info.Protocol))
+	oldConfig, newConfig := runtimeProtocol(*p.info.Protocol), runtimeProtocol(*next.info.Protocol)
+	if oldConfig.AlyraIngress != nil && newConfig.AlyraIngress != nil {
+		oldConfig.AlyraIngress, newConfig.AlyraIngress = nil, nil
+	}
+	return !reflect.DeepEqual(oldConfig, newConfig)
 }
 
 func runtimeProtocol(p panel.Protocol) panel.Protocol {
@@ -65,7 +69,8 @@ func runtimeProtocol(p panel.Protocol) panel.Protocol {
 func (n *Node) Reload(next *Node) (bool, error) {
 	next.InheritTraffic(n)
 	previous := n.protocols()
-	merged, toStart, toStop := planProtocolReload(previous, next.protocols())
+	desired := next.protocols()
+	merged, toStart, toStop := planProtocolReload(previous, desired)
 	for _, p := range toStart {
 		key := protocolIdentity(p.info.Protocol)
 		if err := p.service.Prepare(); err != nil {
@@ -73,7 +78,13 @@ func (n *Node) Reload(next *Node) (bool, error) {
 		}
 	}
 
-	changed := len(toStop)+len(toStart) != 0
+	var refresh []int
+	for i, current := range merged {
+		if current.info.Protocol.Enable && !reflect.DeepEqual(current.info.Protocol.AlyraIngress, desired[i].info.Protocol.AlyraIngress) {
+			refresh = append(refresh, i)
+		}
+	}
+	changed := len(toStop)+len(toStart)+len(refresh) != 0
 	if changed {
 		// The reporter reads both the controller lists and their running state.
 		n.stopReporter()
@@ -99,6 +110,11 @@ func (n *Node) Reload(next *Node) (bool, error) {
 		for _, p := range toStart {
 			attempted = append(attempted, p)
 			if err := runProtocol("start", p, p.service.Start); err != nil {
+				return rollback(err)
+			}
+		}
+		for _, i := range refresh {
+			if err := merged[i].refreshAlyra(desired[i]); err != nil {
 				return rollback(err)
 			}
 		}

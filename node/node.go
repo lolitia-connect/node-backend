@@ -82,6 +82,9 @@ func NewWithVersion(core *vCore.XrayCore, config *conf.Conf, serverconfig *panel
 			return nil, err
 		}
 		p.Version = version
+		if policy := nodeconfig.AlyraIngress; policy != nil {
+			p.InitialAlyraRevision = policy.Revision
+		}
 		if nodeconfig.Type == "mieru" {
 			controller := NewMieruController(config, p, n)
 			controller.traffic = node.traffic
@@ -160,7 +163,25 @@ func (n *Node) Start() error {
 func (n *Node) startReporter() {
 	if n.reportPeriodic == nil {
 		n.reportPeriodic = &task.Task{Name: "reportNode", Interval: n.pushInterval, Execute: n.report}
-		_ = n.reportPeriodic.Start(false)
+		ack := false
+		for _, p := range n.protocols() {
+			if p.info.Protocol.AlyraIngress != nil {
+				ack = true
+				break
+			}
+		}
+		if ack {
+			// The first report also confirms any Mieru policy hot update;
+			// its ordinary heartbeat runs on a separate periodic task.
+			for _, c := range n.mieruNodes {
+				if c.info.Protocol.AlyraIngress != nil && c.apiClient.Client != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = c.reportUserTrafficTask(ctx)
+					cancel()
+				}
+			}
+		}
+		_ = n.reportPeriodic.Start(ack)
 	}
 }
 

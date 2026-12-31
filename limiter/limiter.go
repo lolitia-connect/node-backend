@@ -13,11 +13,13 @@ import (
 type Manager struct {
 	lock     sync.RWMutex
 	limiters map[string]*Limiter
+	routes   map[string]routeAccess
 }
 
 func NewManager() *Manager {
 	return &Manager{
 		limiters: make(map[string]*Limiter),
+		routes:   make(map[string]routeAccess),
 	}
 }
 

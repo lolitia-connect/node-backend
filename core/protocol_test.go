@@ -27,6 +27,7 @@ import (
 	quic "github.com/apernet/quic-go"
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/conf"
+	"github.com/perfect-panel/ppanel-node/core/alyra"
 	inboundbuilder "github.com/perfect-panel/ppanel-node/core/inbound"
 	outboundbuilder "github.com/perfect-panel/ppanel-node/core/outbound"
 	"github.com/xtls/xray-core/app/proxyman"
@@ -66,6 +67,11 @@ func protocolCertificate(t *testing.T) *coreConf.TLSConfig {
 }
 
 func protocolServer(t *testing.T, name string, variant ...string) (*XrayCore, int, *panel.NodeInfo, panel.UserInfo, string) {
+	t.Helper()
+	return protocolServerOn(t, nil, name, variant...)
+}
+
+func protocolServerOn(t *testing.T, route *alyra.Route, name string, variant ...string) (*XrayCore, int, *panel.NodeInfo, panel.UserInfo, string) {
 	t.Helper()
 	var port int
 	var reservations []io.Closer
@@ -116,6 +122,11 @@ func protocolServer(t *testing.T, name string, variant ...string) (*XrayCore, in
 	t.Cleanup(func() { c.Close() })
 	allowLoopbackForTest(t, c)
 	info := &panel.NodeInfo{Id: 1, Type: name, Protocol: &panel.Protocol{Port: port, Transport: "tcp", Cipher: "aes-128-gcm", Encryption: "none"}}
+	if name == "vless" && len(variant) > 0 {
+		info.Protocol.Transport = variant[0]
+		info.Protocol.Path = "/svc"
+		info.Protocol.ServiceName = "svc"
+	}
 	if name == "shadowsocks" && len(variant) != 0 {
 		info.Protocol.Cipher = variant[0]
 		info.Protocol.ServerKey = protocolSS2022ServerKey(variant[0])
@@ -154,23 +165,35 @@ func protocolServer(t *testing.T, name string, variant ...string) (*XrayCore, in
 	user := panel.UserInfo{Id: 1, Uuid: protocolTestUUID}
 	c.LimiterManager.Add("protocol-test", []panel.UserInfo{user}, nil, name)
 	releasePorts()
-	if err := c.AddNodeConfig(inbound); err != nil {
-		t.Fatal(err)
+	tag := "protocol-test"
+	if route == nil {
+		err = c.AddNodeConfig(inbound)
+	} else {
+		tag = "alyra/test"
+		err = c.AddAlyraRoute(inbound, tag, route)
+		c.LimiterManager.SetRoutes("protocol-test", map[string][]panel.UserInfo{tag: {user}})
 	}
-	if _, err := c.AddUsers(&AddUsersParams{Tag: "protocol-test", Users: []panel.UserInfo{user}, NodeInfo: info}); err != nil {
-		t.Fatal(err)
-	}
-	manager, err := c.GetUserManager("protocol-test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitProtocolUser(t, func() bool { return manager.GetUser(context.Background(), "protocol-test|"+user.Uuid) != nil })
+	if _, err := c.AddUsers(&AddUsersParams{Tag: tag, Users: []panel.UserInfo{user}, NodeInfo: info}); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := c.GetUserManager(tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitProtocolUser(t, func() bool { return manager.GetUser(context.Background(), tag+"|"+user.Uuid) != nil })
 	return c, port, info, user, pin
 }
 
 func protocolClient(t *testing.T, name string, port int, pin string, ssCipher ...string) *xray.Instance {
 	t.Helper()
 	item := panel.Outbound{Name: "test-client", Protocol: name, Address: "127.0.0.1", Port: port, UUID: protocolTestUUID, Password: protocolTestUUID}
+	if name == "vless" && len(ssCipher) > 0 {
+		item.Transport = ssCipher[0]
+		item.Path, item.ServiceName = "/svc", "svc"
+	}
 	if name == "hysteria2" {
 		item.Protocol = "hysteria"
 	}

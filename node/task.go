@@ -85,6 +85,13 @@ func (c *Controller) ApplyUserSnapshot(newU []panel.UserInfo) error {
 	if c == nil || newU == nil {
 		return nil
 	}
+	if err := c.info.Protocol.AlyraIngress.ValidateUsers(newU); err != nil {
+		c.apiClient.ResetUserETag()
+		return err
+	}
+	if c.ingress != nil {
+		return c.ApplyAlyraSnapshot(c.info.Protocol.AlyraIngress, newU)
+	}
 	deleted, added := compareUserList(c.userList, newU)
 	if len(deleted) > 0 {
 		c.collectTraffic(0)
@@ -162,10 +169,12 @@ func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo
 	// Include the user ID and both limits, not only the authentication UUID.
 	oldMap := make(map[panel.UserInfo]int, len(old))
 	for i, user := range old {
+		user.AlyraAccess = nil // Route membership is compared per virtual listener.
 		oldMap[user] = i
 	}
 
 	for _, user := range new {
+		user.AlyraAccess = nil
 		if _, exists := oldMap[user]; !exists {
 			added = append(added, user)
 		} else {

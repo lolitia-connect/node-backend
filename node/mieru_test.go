@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	apicommon "github.com/enfein/mieru/v3/apis/common"
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlcommon"
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	"github.com/enfein/mieru/v3/pkg/protocol"
@@ -20,6 +21,38 @@ import (
 	"github.com/perfect-panel/ppanel-node/conf"
 	"google.golang.org/protobuf/proto"
 )
+
+type mieruTestDialer interface {
+	apicommon.Dialer
+	apicommon.PacketDialer
+}
+
+func dialMieru(t *testing.T, c *MieruController, uuid string, dialer mieruTestDialer) (net.Conn, error) {
+	t.Helper()
+	binding := &appctlpb.PortBinding{Port: proto.Int32(int32(c.info.Protocol.Port)), Protocol: appctlpb.TransportProtocol_TCP.Enum()}
+	if c.info.Protocol.Transport == "udp" {
+		binding.Protocol = appctlpb.TransportProtocol_UDP.Enum()
+	}
+	mux, err := appctlcommon.NewClientMuxFromProfile(&appctlpb.ClientProfile{
+		ProfileName: proto.String("test"),
+		User:        &appctlpb.User{Name: proto.String(uuid), Password: proto.String(uuid)},
+		Servers: []*appctlpb.ServerEndpoint{{
+			IpAddress: proto.String("127.0.0.1"), PortBindings: []*appctlpb.PortBinding{binding},
+		}},
+	}, dialer, dialer, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = mux.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	connection, err := mux.DialContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_ = connection.SetDeadline(time.Now().Add(3 * time.Second))
+	return connection, nil
+}
 
 func TestMieruTransportsRefreshUsersAndRestartWithoutPanel(t *testing.T) {
 	for _, transport := range []string{"tcp", "udp"} {
@@ -78,32 +111,7 @@ func TestMieruTransportsRefreshUsersAndRestartWithoutPanel(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer controller.Close()
-			connect := func() (net.Conn, error) {
-				t.Helper()
-				binding := &appctlpb.PortBinding{Port: proto.Int32(int32(port)), Protocol: appctlpb.TransportProtocol_TCP.Enum()}
-				if transport == "udp" {
-					binding.Protocol = appctlpb.TransportProtocol_UDP.Enum()
-				}
-				mux, err := appctlcommon.NewClientMuxFromProfile(&appctlpb.ClientProfile{
-					ProfileName: proto.String("test"),
-					User:        &appctlpb.User{Name: proto.String(uuid), Password: proto.String(uuid)},
-					Servers: []*appctlpb.ServerEndpoint{{
-						IpAddress: proto.String("127.0.0.1"), PortBindings: []*appctlpb.PortBinding{binding},
-					}},
-				}, nil, nil, nil, nil)
-				if err != nil {
-					return nil, err
-				}
-				t.Cleanup(func() { _ = mux.Close() })
-				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-				defer cancel()
-				connection, err := mux.DialContext(ctx)
-				if err != nil {
-					return nil, err
-				}
-				_ = connection.SetDeadline(time.Now().Add(3 * time.Second))
-				return connection, nil
-			}
+			connect := func() (net.Conn, error) { return dialMieru(t, controller, uuid, nil) }
 			request := []byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80}
 			connection, err := connect()
 			if err != nil {
@@ -281,8 +289,8 @@ func TestMieruOnlineReportsRetryShortAndActiveSessions(t *testing.T) {
 	}
 	controller := NewMieruController(conf.New(), client, &panel.NodeInfo{Type: "mieru"})
 	controller.running = true
-	controller.updateUserIDs(map[string]int{"echo-user": 17})
-	connection := &mieruConn{Conn: &mieruTestUserConn{}, controller: controller, users: controller.userIDs}
+	proxy := &mieruProxy{users: map[string]int{"echo-user": 17}}
+	connection := &mieruConn{Conn: &mieruTestUserConn{}, controller: controller, proxy: proxy, users: proxy.users}
 	controller.connections[connection] = struct{}{}
 	connection.record(1, 0)
 	if err := controller.reportOnline(t.Context()); err == nil {
@@ -299,7 +307,7 @@ func TestMieruOnlineReportsRetryShortAndActiveSessions(t *testing.T) {
 	if reports.Load() != 2 {
 		t.Fatalf("short-session reports = %d, want one failure and one retry", reports.Load())
 	}
-	connection = &mieruConn{Conn: &mieruTestUserConn{}, controller: controller, users: controller.userIDs}
+	connection = &mieruConn{Conn: &mieruTestUserConn{}, controller: controller, proxy: proxy, users: proxy.users}
 	controller.connections[connection] = struct{}{}
 	connection.record(0, 1)
 	for range 2 {
@@ -335,7 +343,7 @@ func TestMieruOnlineReportBatchesAndPreservesNewSessions(t *testing.T) {
 			controller.mu.Lock()
 			for _, user := range body.Users {
 				controller.onlineSequence++
-				controller.pendingOnline[user] = controller.onlineSequence
+				controller.pendingOnline[mieruOnline{OnlineUser: user}] = controller.onlineSequence
 			}
 			controller.mu.Unlock()
 		}
@@ -349,7 +357,8 @@ func TestMieruOnlineReportBatchesAndPreservesNewSessions(t *testing.T) {
 	controller = NewMieruController(conf.New(), client, &panel.NodeInfo{Type: "mieru"})
 	for index := range 10001 {
 		controller.onlineSequence++
-		controller.pendingOnline[panel.OnlineUser{UID: 17, IP: fmt.Sprintf("10.0.%d.%d", index/256, index%256)}] = controller.onlineSequence
+		user := panel.OnlineUser{UID: 17, IP: fmt.Sprintf("10.0.%d.%d", index/256, index%256)}
+		controller.pendingOnline[mieruOnline{OnlineUser: user}] = controller.onlineSequence
 	}
 	if err := controller.reportOnline(t.Context()); err != nil {
 		t.Fatal(err)
@@ -377,11 +386,21 @@ func TestMieruOnlineReportsExcludeRevokedUsers(t *testing.T) {
 	}
 	controller := NewMieruController(conf.New(), client, &panel.NodeInfo{Type: "mieru"})
 	controller.running = true
-	controller.updateUserIDs(map[string]int{"echo-user": 17})
-	connection := &mieruConn{Conn: &mieruTestUserConn{}, controller: controller, users: controller.userIDs}
+	proxy := &mieruProxy{users: map[string]int{"echo-user": 17}}
+	controller.proxies = map[string]*mieruProxy{"": proxy}
+	peer, incoming := net.Pipe()
+	defer peer.Close()
+	connection := &mieruConn{Conn: &mieruTestUserConn{incoming}, controller: controller, proxy: proxy, users: proxy.users}
 	controller.connections[connection] = struct{}{}
 	connection.record(1, 0)
-	controller.updateUserIDs(nil)
+	proxy.users = map[string]int{"replacement-uuid": 17}
+	if revoked := controller.revokeLocked(); len(revoked) != 1 || revoked[0] != connection {
+		t.Fatal("active session survived UUID replacement")
+	}
+	_ = incoming.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := connection.Write([]byte("late")); err != errMieruUnauthorized || connection.record(1, 0) {
+		t.Fatal("revoked credential permitted traffic for a reused UID")
+	}
 	if err := controller.reportOnline(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +424,7 @@ func TestMieruSessionForwardsAndCountsBothDirections(t *testing.T) {
 	}()
 	controller := NewMieruController(conf.New(), &panel.NodeClient{}, &panel.NodeInfo{Type: "mieru"})
 	controller.running = true
-	controller.updateUserIDs(map[string]int{"echo-user": 17})
+	proxy := &mieruProxy{users: map[string]int{"echo-user": 17}}
 	client, incoming := net.Pipe()
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
@@ -419,7 +438,7 @@ func TestMieruSessionForwardsAndCountsBothDirections(t *testing.T) {
 	served := make(chan error, 1)
 	go func() {
 		served <- server.ServeConn(&mieruConn{
-			Conn: &mieruTestUserConn{Conn: incoming}, controller: controller, users: controller.userIDs,
+			Conn: &mieruTestUserConn{Conn: incoming}, controller: controller, proxy: proxy, users: proxy.users,
 		})
 	}()
 	port := listener.Addr().(*net.TCPAddr).Port

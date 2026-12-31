@@ -14,6 +14,7 @@ require (
 	github.com/go-resty/resty/v2 v2.16.5
 	github.com/juju/ratelimit v1.0.2
 	github.com/perfect-panel/nowhere v0.0.0
+	github.com/pires/go-proxyproto v0.15.0
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.4
 	github.com/sagernet/sing v0.9.6
 	github.com/shirou/gopsutil/v3 v3.24.5
@@ -171,7 +172,6 @@ require (
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/stun/v3 v3.1.7 // indirect
 	github.com/pion/transport/v4 v4.1.0 // indirect
-	github.com/pires/go-proxyproto v0.15.0 // indirect
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/power-devops/perfstat v0.0.0-20210106213030-5aafc221ea8c // indirect

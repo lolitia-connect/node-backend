@@ -15,6 +15,7 @@ import (
 
 	nw "github.com/perfect-panel/nowhere"
 	"github.com/perfect-panel/ppanel-node/common/logx"
+	"github.com/perfect-panel/ppanel-node/core/alyra"
 	"github.com/sagernet/quic-go"
 	"github.com/xtls/xray-core/common"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -109,7 +110,13 @@ func (h *Handler) Start() error {
 	if h.dispatcher == nil || h.tag == "" {
 		return errors.New("nowhere: missing dispatcher or inbound tag")
 	}
-	lc := net.ListenConfig{}
+	var lc interface {
+		Listen(context.Context, string, string) (net.Listener, error)
+		ListenPacket(context.Context, string, string) (net.PacketConn, error)
+	} = &net.ListenConfig{}
+	if r := alyra.FromContext(h.ctx); r != nil {
+		lc = r
+	}
 	var err error
 	if h.config.Network&NetworkTCP != 0 {
 		h.tcp, err = lc.Listen(h.ctx, "tcp", h.config.Listen)
